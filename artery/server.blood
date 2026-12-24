@@ -1,0 +1,227 @@
+/// The web server: hands out the page, takes strokes, and streams them to everyone.
+///
+/// One thread runs every request to its end, so nothing can happen between "send this visitor the
+/// picture" and "sign them up for changes". That is what makes the stream complete.
+namespace artery
+
+const ROUTE_PAGE: u32 = 1
+const ROUTE_STYLE: u32 = 2
+const ROUTE_SCRIPT: u32 = 3
+const ROUTE_LIVE: u32 = 4
+const ROUTE_PAINT: u32 = 5
+const ROUTE_HISTORY: u32 = 6
+
+/// The hub topic every open page listens to.
+const LIVE: str = "live"
+
+/// Ink for one open page, and for all of them together. Reopening the page gets a fresh supply,
+/// so the second limit is the one that bounds how fast the database can grow.
+const PAGE_INK: u64 = 400
+const PAGE_INK_PER_SECOND: u64 = 40
+const SHARED_INK: u64 = 8000
+const SHARED_INK_PER_SECOND: u64 = 2000
+
+/// Quiet pages hear something at least this often, so they can tell a dead connection from a calm one.
+const PULSE_MS: u64 = 10_000
+
+/// One open page. Its key arrives on its own stream and signs its strokes.
+priv struct Visitor {
+    conn: http.ConnId
+    key: str
+    ink: Ink
+}
+
+priv struct Studio {
+    board: Board
+    visitors: Vec<Visitor>
+    shared: Ink
+}
+
+/// Sent first on every stream: the whole picture and this page's key.
+@derive(std.Json)
+pub struct Hello {
+    pub stroke: u64
+    pub key: str
+    pub ink: u64
+    pub people: u64
+    /// The packed picture in base64.
+    pub picture: str
+}
+
+@derive(std.Json)
+pub struct Painted {
+    pub stroke: u64
+    pub colour: u8
+    pub cells: Vec<u16>
+}
+
+@derive(std.Json, Copy)
+pub struct People { pub people: u64 }
+
+/// The answer to a stroke: its number, and the ink left.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Receipt {
+    pub stroke: u64
+    pub ink: u64
+}
+
+/// What the page needs to know up front, written into it once.
+@derive(std.Json)
+priv struct Config {
+    side: u64
+    stroke_max: u64
+    ink: u64
+    ink_per_second: u64
+    pulse_ms: u64
+    palette: Vec<Colour>
+}
+
+priv fn page() -> str {
+    let config = Config {
+        side: SIDE
+        stroke_max: STROKE_MAX
+        ink: PAGE_INK
+        ink_per_second: PAGE_INK_PER_SECOND
+        pulse_ms: PULSE_MS
+        palette: [c.clone() for c in PALETTE]
+    }
+    PAGE_HTML.replace("{{config}}", std.json.encode(config))
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn unix_seconds() -> u64 needs { std.sys.Clock } {
+    std.num.max(std.sys.Clock.wall().ns / 1_000_000_000, 0).to_u64()
+}
+
+priv fn open_studio() -> std.sync.Mutex<Studio> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    open_store()?
+    std.sync.Mutex.new(Studio {
+        board: load_board()?
+        visitors: []
+        shared: Ink.full(SHARED_INK, SHARED_INK_PER_SECOND, now_ms())
+    })
+}
+
+priv fn refuse(status: u16, why: str) -> http.Outcome { .Reply(http.Response.error_json(status, "refused", why)) }
+
+priv fn asset(kind: str, text: str) -> http.Outcome {
+    .Reply(http.Response.ok(text.clone()).with_content_type(kind).with_header("Cache-Control", "no-cache"))
+}
+
+/// Starts a stream with the whole picture, then signs it up for every later stroke.
+priv fn welcome(mut s: Studio, conn: http.ConnId) -> http.Outcome needs { http.SseHub, std.sys.Clock, std.sys.Random } {
+    let bytes = std.sys.Random.bytes(16) ?? return refuse(503, "no random numbers to make a key from")
+    let key = std.enc.hex_str(bytes)
+    let _ = http.SseHub.subscribe(conn, LIVE)
+    let hello = Hello {
+        stroke: s.board.last
+        key: key.clone()
+        ink: PAGE_INK
+        people: http.SseHub.subscriber_count(LIVE)
+        picture: std.enc.base64_str(s.board.pack(), .Standard)
+    }
+    let _ = http.SseHub.push_to(conn, http.SseFrame { event: "hello", data: std.json.encode(hello) })
+    s.visitors.push(Visitor { conn, key, ink: Ink.full(PAGE_INK, PAGE_INK_PER_SECOND, now_ms()) })
+    .Sse { head: http.ResponseHead.sse() }
+}
+
+/// Checks a stroke, stores it, shows it to everyone, in that order.
+priv fn paint(mut s: Studio, body: [u8]) -> http.Outcome needs { sql.Db, http.SseHub, std.sys.Clock, std.sys.Stdio } {
+    let asked = std.json.decode_bytes<Request>(body) ?? return refuse(400, "send {\"key\", \"colour\", \"cells\": [[x, y], ..]}")
+    let cells = match asked.cells() {
+        .Ok(cells) => cells
+        .Err(why) => return refuse(400, why)
+    }
+    let who = s.visitors.find_index({ v => v.key == asked.key }) ?? return refuse(403, "open the live stream to get a key")
+    let now = now_ms()
+    if s.shared.left(now) < cells.len() || !s.visitors[who].ink.spend(cells.len(), now) {
+        return .Reply(http.Response.error_json(429, "out_of_ink", "out of ink").with_header("Retry-After", "1"))
+    }
+    let _ = s.shared.spend(cells.len(), now)
+    let stroke = Stroke { id: s.board.last + 1, at: unix_seconds(), colour: asked.colour.to_u8(), cells }
+    if (try save(stroke)) is .Err(e) {
+        std.sys.Stdio.eprintln("artery: could not save a stroke: $e")
+        return refuse(503, "could not save that")
+    }
+    s.board.apply(stroke)
+    let receipt = Receipt { stroke: stroke.id, ink: s.visitors[who].ink.left(now) }
+    let news = Painted { stroke: stroke.id, colour: stroke.colour, cells: stroke.cells }
+    let _ = http.SseHub.publish(LIVE, http.SseFrame { event: "paint", data: std.json.encode(news) })
+    .Reply(http.Response.json(200, receipt))
+}
+
+/// A page of strokes after number `after`, each as: number (4 bytes), time (4), colour (1),
+/// count (1), then two bytes a pixel. Low byte first. An empty answer is the end.
+priv fn history(after: str) -> http.Outcome needs { sql.Db } {
+    let from = std.num.parse_u32(after) ?? return refuse(400, "history starts after a stroke number")
+    let strokes = strokes_after(from.to_u64()) ?? return refuse(503, "could not read the history")
+    let out = std.bytes.Bytes.new()
+    for s in strokes {
+        out.push_u32_le(s.id.to_u32())
+        out.push_u32_le(s.at.to_u32())
+        out.push_byte(s.colour)
+        out.push_byte(s.cells.len().to_u8())
+        out.push_bytes(pack_cells(s.cells))
+    }
+    .Reply(http.Response.bytes(200, std.bytes.Bytes.into_vec(move out)).with_header("Cache-Control", "no-cache"))
+}
+
+pub layer Gallery: http.Exchange needs { sql.Db, http.SseHub, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    let studio: std.sync.Mutex<Studio> = open_studio()?
+    let html: str = page()
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/", ROUTE_PAGE, .Discard)?
+        b.add_with_plan(.Get, "/style.css", ROUTE_STYLE, .Discard)?
+        b.add_with_plan(.Get, "/script.js", ROUTE_SCRIPT, .Discard)?
+        b.add_stream(.Get, "/api/live", ROUTE_LIVE)?
+        b.add_with_plan(.Post, "/api/paint", ROUTE_PAINT, .Buffer { max_bytes: .Some(4096) })?
+        b.add_with_plan(.Get, "/api/history/{after}", ROUTE_HISTORY, .Discard)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(answer) { return .Reply(move answer) }
+        match req.route_id {
+            ROUTE_PAGE => asset("text/html; charset=utf-8", html)
+            ROUTE_STYLE => asset("text/css; charset=utf-8", STYLE_CSS)
+            ROUTE_SCRIPT => asset("text/javascript; charset=utf-8", SCRIPT_JS)
+            ROUTE_LIVE => std.sync.Mutex.with(studio) { mut s => welcome(mut s, meta.conn_id) }
+            ROUTE_PAINT => std.sync.Mutex.with(studio) { mut s => paint(mut s, req.body_bytes()) }
+            _ => history(req.param(0) ?? "")
+        }
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        head.headers.set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'") ?? ()
+        head.headers.set("X-Content-Type-Options", "nosniff") ?? ()
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if meta.route_id == ROUTE_LIVE {
+            std.sync.Mutex.with(studio) { mut s => s.visitors.retain { v => v.conn != meta.conn_id } }
+        }
+    }
+}
+
+/// When the page count last went out, and what it said.
+@derive(Copy)
+priv struct Pulse {
+    people: u64
+    at_ms: u64
+}
+
+/// Tells every page how many are open, when that changes and at least every [[PULSE_MS]].
+pub layer HeadCount: http.Ticker needs { http.SseHub } {
+    let last: std.cell.Cell<Pulse> = std.cell.Cell.new(Pulse { people: 0, at_ms: 0 })
+
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        let people = http.SseHub.subscriber_count(LIVE)
+        let before = last.get()
+        if people != before.people || now_ms >= before.at_ms + PULSE_MS {
+            last.set(Pulse { people, at_ms: now_ms })
+            let _ = http.SseHub.publish(LIVE, http.SseFrame { event: "people", data: std.json.encode(People { people }) })
+        }
+        .Continue
+    }
+}

@@ -1,0 +1,120 @@
+/// The picture and the ink that limits how fast it can change. No I/O here.
+namespace artery
+
+/// Pixels along each side of the canvas.
+pub const SIDE: u64 = 128
+/// Most pixels one stroke may hold.
+pub const STROKE_MAX: u64 = 128
+
+@derive(std.Json)
+pub struct Colour {
+    pub name: str
+    pub hex: str
+}
+
+/// The palette. A pixel stores its place in this list, and 0 is the bare canvas.
+pub const PALETTE: [Colour; 16] = [
+    Colour { name: "Porcelain", hex: "#eef1f3" }
+    Colour { name: "Ash", hex: "#b4bcc6" }
+    Colour { name: "Slate", hex: "#626d80" }
+    Colour { name: "Ink", hex: "#1b1826" }
+    Colour { name: "Umber", hex: "#7d4a2c" }
+    Colour { name: "Oxblood", hex: "#7f0f26" }
+    Colour { name: "Vermilion", hex: "#e8302a" }
+    Colour { name: "Coral", hex: "#ff8266" }
+    Colour { name: "Blush", hex: "#ffc6cf" }
+    Colour { name: "Marigold", hex: "#ffa51f" }
+    Colour { name: "Lemon", hex: "#ffe552" }
+    Colour { name: "Moss", hex: "#2f7d46" }
+    Colour { name: "Mint", hex: "#86dd8a" }
+    Colour { name: "Sky", hex: "#58c3f2" }
+    Colour { name: "Vein", hex: "#2a4fd0" }
+    Colour { name: "Iris", hex: "#8b4bd1" }
+]
+
+/// One drag of the brush: some pixels, one colour. Pixels are numbered row by row.
+@derive(Eq, Show)
+pub struct Stroke {
+    pub id: u64
+    /// Unix time in seconds.
+    pub at: u64
+    pub colour: u8
+    pub cells: Vec<u16>
+}
+
+/// The picture after stroke number `last`.
+pub struct Board {
+    pub colours: Vec<u8>
+    pub last: u64
+}
+
+pub fn Board.new() -> Board { Board { colours: Vec.filled<u8>(SIDE * SIDE, 0), last: 0 } }
+
+/// Lays a stroke on the picture. Anything outside it is skipped, so a damaged
+/// database can't take the server down.
+pub fn Board.apply(mut b: Board, s: Stroke) {
+    if s.colour.to_u64() < PALETTE.len() {
+        for cell in s.cells {
+            if cell.to_u64() < b.colours.len() { b.colours[cell.to_u64()] = s.colour }
+        }
+    }
+    b.last = s.id
+}
+
+/// Two pixels to a byte, the first in the high half: 8 KB for the whole picture.
+pub fn Board.pack(b: Board) -> Vec<u8> {
+    [b.colours[i * 2] << 4 | b.colours[i * 2 + 1] for i in 0..b.colours.len() / 2]
+}
+
+/// What a page asks for when it paints: `{"key":"..","colour":6,"cells":[[3,4],[4,4]]}`.
+@derive(std.Json)
+pub struct Request {
+    pub key: str
+    pub colour: u64
+    pub cells: Vec<Vec<u64>>
+}
+
+/// The pixels asked for, or what is wrong with the request.
+pub fn Request.cells(r: Request) -> Result<Vec<u16>, str> {
+    if r.colour >= PALETTE.len() { return .Err("colour must be 0 to ${PALETTE.len() - 1}") }
+    if r.cells.len() == 0 || r.cells.len() > STROKE_MAX { return .Err("a stroke has 1 to $STROKE_MAX cells") }
+    let out: Vec<u16> = []
+    for at in r.cells {
+        if at.len() != 2 { return .Err("a cell is [x, y]") }
+        if at[0] >= SIDE || at[1] >= SIDE { return .Err("x and y must be 0 to ${SIDE - 1}") }
+        out.push((at[1] * SIDE + at[0]).to_u16())
+    }
+    .Ok(out)
+}
+
+/// A supply of ink that refills with time. One pixel costs one unit.
+@derive(Copy, Eq, Show)
+pub struct Ink {
+    pub size: u64
+    pub per_second: u64
+    /// What is left, in thousandths of a unit.
+    pub milli: u64
+    pub at_ms: u64
+}
+
+pub fn Ink.full(size: u64, per_second: u64, now_ms: u64) -> Ink {
+    Ink { size, per_second, milli: size * 1000, at_ms: now_ms }
+}
+
+/// Whole units left at `now_ms`, after topping up.
+pub fn Ink.left(mut i: Ink, now_ms: u64) -> u64 {
+    if now_ms > i.at_ms {
+        // An hour refills any supply and keeps the sum far from overflow.
+        let passed = std.num.min(now_ms - i.at_ms, 3_600_000)
+        i.milli = std.num.min(i.milli + passed * i.per_second, i.size * 1000)
+        i.at_ms = now_ms
+    }
+    i.milli / 1000
+}
+
+/// Takes `amount` if there is enough, else takes nothing.
+pub fn Ink.spend(mut i: Ink, amount: u64, now_ms: u64) -> bool {
+    if i.left(now_ms) < amount { return false }
+    i.milli -= amount * 1000
+    true
+}

@@ -1,4 +1,4 @@
-/// A shared pixel canvas: HTTP, WebSockets and SQLite in one binary.
+/// A shared pixel canvas: HTTP, server-sent events and SQLite in one binary.
 Package {
     name: "artery"
     version: "0.1.0"

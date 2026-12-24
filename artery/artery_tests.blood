@@ -1,0 +1,306 @@
+namespace artery
+
+priv fn stroke(id: u64, colour: u8, cells: Vec<u16>) -> Stroke {
+    Stroke { id, at: 1000 + id, colour, cells: cells.clone() }
+}
+
+/// What `Request.cells` says about a request written as JSON, or "bad json".
+priv fn verdict(json: str) -> str {
+    let r = std.json.decode<Request>(json) ?? return "bad json"
+    match r.cells() {
+        .Ok(cells) => "$cells"
+        .Err(why) => why
+    }
+}
+
+// ---- the picture ----
+
+test "a stroke lands on its pixels and the later one wins" {
+    let b = Board.new()
+    b.apply(stroke(1, 6, [0, 1, 16383]))
+    b.apply(stroke(2, 15, [1]))
+    assert b.last == 2
+    assert b.colours[0] == 6 && b.colours[1] == 15 && b.colours[2] == 0 && b.colours[16383] == 6
+    let packed = b.pack()
+    assert packed.len() == 8192
+    assert packed[0] == 0x6F && packed[1] == 0 && packed[8191] == 0x06
+}
+
+test "a stroke outside the picture or the palette changes nothing" {
+    let b = Board.new()
+    b.apply(stroke(1, 6, [16384, 65535]))
+    b.apply(stroke(2, 16, [0]))
+    b.apply(stroke(3, 255, [0]))
+    assert b.last == 3
+    for c in b.colours { assert c == 0 }
+}
+
+test "a request is turned into pixels, row by row" {
+    assert verdict("{\"key\":\"k\",\"colour\":15,\"cells\":[[0,0],[127,0],[0,1],[127,127]]}") == "[0, 127, 128, 16383]"
+}
+
+test "a request that isn't a stroke says what is wrong" {
+    let range = "x and y must be 0 to 127"
+    assert verdict("{\"key\":\"k\",\"colour\":16,\"cells\":[[0,0]]}") == "colour must be 0 to 15"
+    assert verdict("{\"key\":\"k\",\"colour\":1,\"cells\":[]}") == "a stroke has 1 to 128 cells"
+    assert verdict("{\"key\":\"k\",\"colour\":1,\"cells\":[[128,0]]}") == range
+    assert verdict("{\"key\":\"k\",\"colour\":1,\"cells\":[[0,128]]}") == range
+    assert verdict("{\"key\":\"k\",\"colour\":1,\"cells\":[[18446744073709551615,18446744073709551615]]}") == range
+    for cell in ["[]", "[1]", "[1,2,3]"] {
+        assert verdict("{\"key\":\"k\",\"colour\":1,\"cells\":[[1,1],$cell]}") == "a cell is [x, y]"
+    }
+    for number in ["-1", "1.5", "1e400", "18446744073709551616", "\"1\"", "null", "true"] {
+        assert verdict("{\"key\":\"k\",\"colour\":$number,\"cells\":[[1,1]]}") == "bad json"
+        assert verdict("{\"key\":\"k\",\"colour\":1,\"cells\":[[1,$number]]}") == "bad json"
+    }
+}
+
+test "a stroke holds 128 pixels and not one more" {
+    let cells = std.text.join(["[$i,5]" for i in 0..128], ",")
+    assert verdict("{\"key\":\"k\",\"colour\":1,\"cells\":[$cells]}").starts_with("[640, 641")
+    assert verdict("{\"key\":\"k\",\"colour\":1,\"cells\":[$cells,[0,0]]}") == "a stroke has 1 to 128 cells"
+}
+
+// ---- ink ----
+
+test "ink runs out, refuses without taking any, and refills to its size" {
+    let ink = Ink.full(10, 2, 5000)
+    assert ink.spend(8, 5000)
+    assert !ink.spend(3, 5000)
+    assert ink.left(5000) == 2
+    assert ink.left(5499) == 2
+    assert ink.left(5500) == 3
+    assert ink.spend(3, 5500)
+    assert ink.left(60_000) == 10
+}
+
+test "ink refills in small steps as fast as in one" {
+    let ink = Ink.full(10, 2, 0)
+    assert ink.spend(10, 0)
+    for ms in 1..=1000 { let _ = ink.left(ms) }
+    assert ink.left(1000) == 2
+}
+
+test "ink survives a clock that jumps" {
+    let ink = Ink.full(10, 2, 5000)
+    assert ink.spend(10, 5000)
+    assert ink.left(4000) == 0
+    assert ink.left(18_446_744_073_709_551_615) == 10
+}
+
+// ---- the store ----
+
+test "strokes come back in order, and the picture with them" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        open_store()?
+        assert load_board()?.last == 0
+        save(stroke(1, 6, [3, 258, 16383]))?
+        save(stroke(2, 2, [3]))?
+        assert strokes_after(0)? == [stroke(1, 6, [3, 258, 16383]), stroke(2, 2, [3])]
+        assert strokes_after(1)? == [stroke(2, 2, [3])]
+        assert strokes_after(2)?.len() == 0
+        let b = load_board()?
+        assert b.last == 2 && b.colours[3] == 2 && b.colours[258] == 6
+    }
+}
+
+test "the picture survives closing and opening the file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        std.r#test.with_temp_dir("artery") { dir =>
+            provide { sql.sqlite.Open("$dir/picture.db", .{}) } {
+                open_store()?
+                save(stroke(1, 9, [77]))?
+            }
+            provide { sql.sqlite.Open("$dir/picture.db", .{}) } {
+                open_store()?
+                let b = load_board()?
+                assert b.last == 1 && b.colours[77] == 9
+            }
+        }?
+    }
+}
+
+test "more strokes than one read holds still make one picture" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        open_store()?
+        for i in 1..=2500 { save(stroke(i, 7, [i.to_u16()]))? }
+        assert strokes_after(0)?.len() == 1000
+        assert strokes_after(2000)?.len() == 500
+        let b = load_board()?
+        assert b.last == 2500 && b.colours[0] == 0 && b.colours[1] == 7 && b.colours[2500] == 7 && b.colours[2501] == 0
+    }
+}
+
+test "damaged rows are read without a crash" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        open_store()?
+        save(stroke(1, 6, [5]))?
+        let odd: Vec<u8> = [9, 0, 255]
+        let long: Vec<u8> = Vec.filled<u8>(1000, 255)
+        let _ = sql"INSERT INTO strokes(id, at, colour, cells) VALUES(2, -5, -1, $odd)".exec()?
+        let _ = sql"INSERT INTO strokes(id, at, colour, cells) VALUES(3, 9223372036854775807, 9000, $long)".exec()?
+        let _ = sql"INSERT INTO strokes(id, at, colour, cells) VALUES(-4, 0, 1, $odd)".exec()?
+        let _ = sql"INSERT INTO strokes(id, at, colour, cells) VALUES(4294967296, 0, 1, $odd)".exec()?
+        let strokes = strokes_after(0)?
+        assert strokes.len() == 3
+        assert strokes[1] == Stroke { id: 2, at: 0, colour: 255, cells: [9] }
+        assert strokes[2].at == 4_294_967_295 && strokes[2].cells.len() == 128
+        let b = load_board()?
+        assert b.last == 3 && b.colours[5] == 6 && b.colours[9] == 0
+    }
+}
+
+// ---- the routes ----
+
+/// Paints through the API and gives back the answer.
+priv fn send(server: http.TestServer, key: str, colour: u64, cells: Vec<Vec<u64>>) -> http.TestRes needs { http.Exchange } {
+    server.post_json("/api/paint", Request { key: key.clone(), colour, cells: cells.clone() })
+}
+
+/// Everything the hub is about to send, as "slot event data".
+priv fn sent() -> Vec<str> needs { http.SseHub } {
+    ["${d.conn.slot} ${d.frame.event} ${d.frame.data}" for d in http.SseHub.drain_pending()]
+}
+
+/// Opens the live stream and gives back its first message.
+priv fn join(server: http.TestServer) -> Hello needs { http.Exchange, http.SseHub } fails { std.json.Bad } {
+    let _ = http.SseHub.drain_pending()
+    let res = server.get("/api/live")
+    assert res.status == 200 && res.header("content-type") == .Some("text/event-stream")
+    let first = http.SseHub.drain_pending()
+    assert first.len() == 1 && first[0].frame.event == "hello"
+    std.json.decode<Hello>(first[0].frame.data)?
+}
+
+test "the page arrives whole, with its settings and no way to load anything from elsewhere" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.SseHub.Memory(.{}), Gallery } {
+        let server = http.TestServer.new()?
+        let page = server.get("/")
+        assert page.status == 200 && page.header("content-type") == .Some("text/html; charset=utf-8")
+        assert (page.header("content-security-policy") ?? "").starts_with("default-src 'self'")
+        let html = page.body_text()?
+        assert html.contains("\"side\":128") && html.contains("#e8302a") && !html.contains("{{")
+        for (path, kind) in [("/style.css", "text/css; charset=utf-8"), ("/script.js", "text/javascript; charset=utf-8")] {
+            let res = server.get(path)
+            assert res.status == 200 && res.header("content-type") == .Some(kind) && res.body_text()?.len() > 1000
+        }
+    }
+}
+
+test "a stroke reaches every open page once, and the painter gets a receipt" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.SseHub.Memory(.{}), Gallery } {
+        let server = http.TestServer.new()?
+        let me = join(server)?
+        assert me.stroke == 0 && me.ink == 400 && me.people == 1 && me.key.len() == 32
+        assert std.enc.base64_decode_vec(me.picture, .Standard)?.len() == 8192
+        assert http.SseHub.subscribe(http.ConnId { slot: 7, gen: 1 }, LIVE)
+        let res = send(server, me.key, 6, [[3, 4], [4, 4]])
+        assert res.status == 200
+        assert res.json<Receipt>()? == Receipt { stroke: 1, ink: 398 }
+        let news = "paint {\"stroke\":1,\"colour\":6,\"cells\":[515,516]}"
+        assert sent() == ["0 $news", "7 $news"]
+    }
+}
+
+test "a page that lost its connection comes back to every stroke it missed" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.SseHub.Memory(.{}), Gallery } {
+        let server = http.TestServer.new()?
+        let me = join(server)?
+        assert send(server, me.key, 6, [[0, 0]]).status == 200
+        http.SseHub.unsubscribe_all(http.ConnId { slot: 0, gen: 0 })
+        assert send(server, me.key, 15, [[1, 0], [127, 127]]).status == 200
+        assert sent().len() == 0
+        let back = join(server)?
+        assert back.stroke == 2
+        let picture = std.enc.base64_decode_vec(back.picture, .Standard)?
+        assert picture[0] == 0x6F && picture[8191] == 0x0F
+    }
+}
+
+test "a stroke that isn't one is refused, changes nothing and tells nobody" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.SseHub.Memory(.{}), Gallery } {
+        let server = http.TestServer.new()?
+        let me = join(server)?
+        let nested = "[".repeat(3000)
+        for body in ["", "{", "null", "[]", "{}", "\u{0}", nested, "{\"key\":\"${me.key}\",\"colour\":1,\"cells\":$nested"] {
+            assert server.call(http.TestReq.post("/api/paint").body_text(body)).status == 400
+        }
+        let raw: Vec<u8> = [0xFF, 0xFE, 0x00, 0x7B]
+        assert server.call(http.TestReq.post("/api/paint").body_bytes(raw)).status == 400
+        assert send(server, me.key, 16, [[0, 0]]).status == 400
+        assert send(server, me.key, 1, [[128, 0]]).status == 400
+        assert send(server, me.key, 1, []).status == 400
+        assert send(server, "", 1, [[0, 0]]).status == 403
+        assert send(server, "' OR 1=1 --", 1, [[0, 0]]).status == 403
+        assert server.call(http.TestReq.post("/api/paint").body_text(" ".repeat(5000))).status == 413
+        assert sent().len() == 0
+        assert join(server)?.stroke == 0
+        assert strokes_after(0)?.len() == 0
+    }
+}
+
+test "wrong paths and methods are refused" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.SseHub.Memory(.{}), Gallery } {
+        let server = http.TestServer.new()?
+        assert server.get("/nope").status == 404
+        assert server.get("/../artery.db").status == 404
+        assert server.get("/api/paint").status == 405
+        assert server.call(http.TestReq.post("/")).status == 405
+        for after in ["-1", "x", "1.5", "4294967296", "%27", "1%20OR%201"] {
+            assert server.get("/api/history/$after").status == 400
+        }
+    }
+}
+
+test "ink runs out, says when to come back, and refills" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.SseHub.Memory(.{}), Gallery } {
+        std.sys.Clock.Test.set_step(std.time.nanos(0))
+        let server = http.TestServer.new()?
+        let me = join(server)?
+        let row: Vec<Vec<u64>> = [[x, 0] for x in 0..100]
+        for left in [300u64, 200, 100, 0] {
+            assert send(server, me.key, 1, row).json<Receipt>()?.ink == left
+        }
+        let dry = send(server, me.key, 1, [[0, 0]])
+        assert dry.status == 429 && dry.header("retry-after") == .Some("1")
+        assert join(server)?.stroke == 4
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        assert send(server, me.key, 1, [[0, 0]]).json<Receipt>()?.ink == 39
+    }
+}
+
+test "history gives every stroke in order, then nothing" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, http.SseHub.Memory(.{}) } {
+        open_store()?
+        save(stroke(1, 6, [515, 516]))?
+        for i in 2..=1001 { save(stroke(i, 2, [1]))? }
+        provide { Gallery } {
+            let server = http.TestServer.new()?
+            let first = server.get("/api/history/0")
+            assert first.status == 200
+            // 1000 strokes of 10 bytes and two a pixel, one of them with a pixel more.
+            assert first.body.len() == 12_002
+            assert first.body[0..14].to_vec() == [1, 0, 0, 0, 0xE9, 3, 0, 0, 6, 2, 3, 2, 4, 2]
+            assert server.get("/api/history/1000").body.len() == 12
+            assert server.get("/api/history/1001").body.len() == 0
+            assert server.get("/api/history/4294967295").body.len() == 0
+        }
+    }
+}
+
+test "the head count goes out when it changes, and now and then regardless" {
+    provide { std.sys.Random.Fixed, http.SseHub.Memory(.{}), HeadCount } {
+        assert http.SseHub.subscribe(http.ConnId { slot: 1, gen: 1 }, LIVE)
+        let _ = http.Ticker.on_tick(200)
+        assert sent() == ["1 people {\"people\":1}"]
+        let _ = http.Ticker.on_tick(400)
+        assert sent().len() == 0
+        assert http.SseHub.subscribe(http.ConnId { slot: 2, gen: 1 }, LIVE)
+        let _ = http.Ticker.on_tick(600)
+        assert sent() == ["1 people {\"people\":2}", "2 people {\"people\":2}"]
+        let _ = http.Ticker.on_tick(10_599)
+        assert sent().len() == 0
+        let _ = http.Ticker.on_tick(10_600)
+        assert sent().len() == 2
+    }
+}
