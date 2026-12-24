@@ -1,0 +1,111 @@
+/// The materials, and the four bytes that make up one cell of the world.
+namespace platelet
+
+@repr(u8) @derive(Copy, Eq, Show)
+pub enum Kind {
+    Air
+    Sand
+    Water
+    Stone
+    Wood
+    Fire
+    Oil
+    Plant
+    Lava
+    Acid
+    Blood
+    // Nobody pours these. They turn up when other things meet.
+    Smoke
+    Steam
+    Glass
+    Scab
+    Ash
+    Ember
+    /// The rim of the world. Nothing moves it, paints it or eats it.
+    Wall
+}
+
+/// Every kind, in order, so a number from the page can be turned back into a kind.
+const KINDS: [Kind; 18] = [
+    .Air, .Sand, .Water, .Stone, .Wood, .Fire, .Oil, .Plant, .Lava, .Acid, .Blood,
+    .Smoke, .Steam, .Glass, .Scab, .Ash, .Ember, .Wall,
+]
+
+/// The kind with this number, if there is one that a person may paint with.
+pub fn paintable(code: u32) -> Option<Kind> {
+    if code < 16 { .Some(KINDS[code.to_u64()]) } else { .None }
+}
+
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Cell {
+    pub kind: Kind = .Air
+    /// A clock. Fire, smoke, steam and embers count down; blood counts up while it touches air.
+    pub life: u8 = 0
+    /// Random per cell, for texture. The low bit is also the way a liquid is heading.
+    pub shade: u8 = 0
+    /// Which tick last moved this cell, so nothing moves twice in one tick.
+    pub moved: u8 = 0
+}
+
+pub fn Cell.new(kind: Kind, roll: u32) -> Cell {
+    let spread = (roll >> 8).to_u8()
+    let life: u8 = match kind {
+        .Fire => 30 + spread % 60
+        .Smoke | .Steam | .Ember => 155 + spread % 100
+        _ => 0
+    }
+    Cell { kind, life, shade: roll.to_u8() }
+}
+
+/// Blood that has met air this many times is a scab.
+pub const CLOT: u8 = 160
+
+pub fn Cell.goes_right(c: Cell) -> bool { c.shade % 2 == 1 }
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Solid, Powder, Liquid, Gas }
+
+pub fn phase(k: Kind) -> Phase {
+    match k {
+        .Sand | .Ash => .Powder
+        .Water | .Oil | .Lava | .Acid | .Blood => .Liquid
+        .Air | .Fire | .Smoke | .Steam => .Gas
+        _ => .Solid
+    }
+}
+
+/// Heavier things sink through lighter ones. A solid is never moved.
+pub fn weight(k: Kind) -> u8 {
+    match k {
+        .Fire | .Smoke | .Steam => 5
+        .Air => 10
+        .Oil => 40
+        .Ash => 45
+        .Water => 50
+        .Acid => 55
+        .Blood => 60
+        .Lava => 80
+        .Sand => 90
+        _ => 255
+    }
+}
+
+/// How many cells a liquid may run sideways in one tick.
+pub fn reach(k: Kind) -> u64 {
+    match k {
+        .Water => 6
+        .Acid => 4
+        .Oil => 3
+        .Blood => 2
+        _ => 1
+    }
+}
+
+/// A thick liquid only runs sideways on one tick in this many.
+pub fn thickness(k: Kind) -> u32 {
+    match k {
+        .Blood => 2
+        .Lava => 5
+        _ => 1
+    }
+}

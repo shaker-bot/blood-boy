@@ -1,0 +1,89 @@
+/// Colours: turns cells into pixels.
+namespace platelet
+
+const NIGHT: u32 = 0x1c1030
+
+/// Blends two 0xRRGGBB colours. `t` runs from 0 (all `a`) to 256 (all `b`).
+priv fn mix(a: u32, b: u32, t: u32) -> u32 {
+    let keep: u32 = 256 - t
+    let rb = ((a & 0xff00ff) * keep + (b & 0xff00ff) * t) >> 8
+    let g = ((a & 0x00ff00) * keep + (b & 0x00ff00) * t) >> 8
+    (rb & 0xff00ff) | (g & 0x00ff00)
+}
+
+/// 0 up to 255 and back down again, once every 512.
+priv fn wave(n: u32) -> u32 {
+    let at = n % 512
+    if at < 256 { at } else { 511 - at }
+}
+
+/// One cell's colour as 0xRRGGBB. `open` says there is air right above it.
+pub fn colour(c: Cell, open: bool, tick: u32) -> u32 {
+    let grain = c.shade.to_u32()
+    let life = c.life.to_u32()
+    // Lava, fire and embers shimmer, each cell at its own point in the wave.
+    let glow = wave(grain * 7 + tick * 3)
+    match c.kind {
+        .Air => NIGHT
+        .Sand => mix(0xd99a4e, 0xffd992, grain)
+        .Water => mix(0x2f6fd0, 0x9fdcff, if open { 190 } else { grain / 6 })
+        .Stone => mix(0x6d6788, 0x9a94b4, grain)
+        .Wood => mix(0x7a4527, 0xb87646, grain)
+        .Fire => if life > 45 { mix(0xffb52e, 0xfff6c4, glow) } else { mix(0xc92a2a, 0xffa52b, life * 5) }
+        .Oil => mix(0x4d3413, 0xe0ab4a, if open { 170 } else { grain / 5 })
+        .Plant => if life == 0 { mix(0x2f9a58, 0x9be36b, grain) } else { mix(0xe03a6d, 0xff9dbb, grain) }
+        .Lava => mix(0xf03a17, 0xffc53d, glow)
+        .Acid => mix(0x9fdc1d, 0xf0ff9a, if open { 200 } else { grain / 4 })
+        // Fresh blood is bright and darkens as it clots.
+        .Blood => mix(mix(0xe3132f, 0xff7a80, if open { 90 } else { grain / 8 }), 0x7d1026, life * 256 / CLOT.to_u32())
+        .Smoke => mix(NIGHT, 0x9d93b8, life * 3 / 4)
+        .Steam => mix(NIGHT, 0xe9f4ff, life * 3 / 4)
+        .Glass => mix(0x9fd8dd, 0xe2fbfb, grain)
+        .Scab => mix(0x4a0f1e, 0x83223a, grain)
+        .Ash => mix(0x8d8792, 0xcac3cb, grain)
+        .Ember => mix(0x5a1a12, 0xff7a2a, glow)
+        .Wall => 0x0f071d
+    }
+}
+
+/// Draws the world as RGBA bytes, one pixel per cell.
+pub fn render(cells: [Cell], width: u64, mut pixels: [u32], tick: u32) {
+    for i in 0..std.num.min(cells.len(), pixels.len()) {
+        let open = i >= width && cells[i - width].kind is .Air
+        let rgb = colour(cells[i], open, tick)
+        pixels[i] = 0xff000000 | (rgb & 0xff) << 16 | (rgb & 0xff00) | rgb >> 16
+    }
+}
+
+/// One pixel of the glow covers a square this many cells wide.
+const GLOW: u64 = 8
+
+/// The light of fire, lava and embers, as a small blurred picture to lay over the big one.
+/// It has one spare pixel all the way round, so light can fade out past the edge of the world.
+pub fn glow(cells: [Cell], width: u64, mut pixels: [u32]) {
+    let w = (width + GLOW - 1) / GLOW + 2
+    let light = Vec.filled<u32>(pixels.len(), 0)
+    for i in 0..cells.len() {
+        let bright: u32 = match cells[i].kind {
+            .Fire => 14
+            .Lava | .Ember => 6
+            _ => continue
+        }
+        light[(i / width / GLOW + 1) * w + i % width / GLOW + 1] += bright
+    }
+    for _ in 0..3 { light = soften(light, w) }
+    for i in 0..light.len() {
+        let t = std.num.min(light[i], 256)
+        pixels[i] = 0xff000000 | (t * 24 >> 8) << 16 | (t * 80 >> 8) << 8 | t * 200 >> 8
+    }
+}
+
+/// Spreads every value over its four neighbours. The outer ring stays dark.
+priv fn soften(light: Vec<u32>, w: u64) -> Vec<u32> {
+    let out = Vec.filled<u32>(light.len(), 0)
+    for i in w..light.len() - w {
+        if i % w == 0 || i % w == w - 1 { continue }
+        out[i] = (light[i] * 4 + light[i - 1] + light[i + 1] + light[i - w] + light[i + w]) / 8
+    }
+    out
+}

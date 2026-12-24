@@ -1,0 +1,173 @@
+/* A tissue stain: eosin pink for the page, haematoxylin violet for the ink. */
+:root {
+  --page: #f2b3c4;
+  --pale: #fce6ec;
+  --rail: #dd8fa6;
+  --ink: #2b1144;
+  --blood: #c20f2c;
+  --night: #1c1030;
+}
+
+* { box-sizing: border-box; margin: 0; }
+
+html, body { height: 100%; }
+
+body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  height: 100dvh;
+  padding: max(14px, env(safe-area-inset-top)) 20px max(14px, env(safe-area-inset-bottom));
+  overflow: hidden;
+  background: var(--page);
+  color: var(--ink);
+  font: 500 15px/1.25 "Avenir Next", "Segoe UI", Ubuntu, system-ui, sans-serif;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+button, input { font: inherit; color: inherit; }
+button { border: 0; background: none; cursor: pointer; touch-action: manipulation; }
+:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
+
+header { display: flex; align-items: flex-end; gap: 28px; }
+h1 { line-height: 0; }
+h1 svg { width: 123px; height: 27px; fill: var(--blood); }
+
+nav { display: flex; gap: 4px; }
+nav button { padding: 5px 8px 3px; border-bottom: 3px solid transparent; white-space: nowrap; }
+nav button:hover { border-color: var(--rail); }
+nav button[aria-pressed="true"] { border-color: var(--ink); }
+
+#note { flex: 1; padding-bottom: 6px; text-align: right; }
+
+/* The world is a glass slide: a dark field with a pale, thick edge. */
+#slide { position: relative; flex: 1; min-height: 0; display: grid; place-items: center; }
+#world {
+  display: block;
+  border-radius: 3px;
+  box-shadow: 0 0 0 7px var(--pale);
+  background: var(--night);
+  image-rendering: pixelated;
+  cursor: crosshair;
+  touch-action: none;
+}
+#slide.paused::after {
+  content: "Paused";
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 4px 12px;
+  background: var(--pale);
+  pointer-events: none;
+}
+#ring {
+  position: absolute;
+  left: 0;
+  top: 0;
+  border: 1.5px solid var(--pale);
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px var(--night);
+  pointer-events: none;
+  visibility: hidden;
+}
+
+footer { display: flex; align-items: center; justify-content: space-between; gap: 28px; }
+
+/* Test tubes in a rack. The rail runs behind them, and the tube in use is lifted out. */
+#rack {
+  display: flex;
+  background: linear-gradient(var(--rail), var(--rail)) 0 34px / 100% 9px no-repeat;
+}
+.tube {
+  position: relative;
+  width: 52px;
+  padding: 10px 0 0;
+  text-align: center;
+  font-size: 13px;
+}
+.tube canvas {
+  display: block;
+  width: 28px;
+  height: 52px;
+  margin: 0 auto 5px;
+  border: 2px solid var(--ink);
+  border-top: 0;
+  border-radius: 1px 1px 13px 13px;
+  background: var(--night);
+  image-rendering: pixelated;
+  transition: transform 160ms ease-out;
+}
+.tube:hover canvas { transform: translateY(-3px); }
+.tube[aria-pressed="true"] canvas { transform: translateY(-10px); }
+.tube span { display: block; border-bottom: 3px solid transparent; }
+.tube[aria-pressed="true"] span { border-color: var(--blood); font-weight: 700; }
+.tube kbd { position: absolute; top: 14px; right: 2px; font: inherit; font-size: 11px; opacity: 0.75; }
+.tube[data-hint] canvas { border-style: dashed; background: none; }
+.tube.found canvas { animation: fill 700ms ease-out; }
+@keyframes fill { from { clip-path: inset(100% 0 0); } 40% { transform: translateY(-14px); } to { clip-path: inset(0); } }
+
+#controls { display: grid; grid-template-columns: repeat(4, auto); gap: 10px 8px; align-items: center; }
+#controls button { min-width: 62px; height: 36px; padding: 0 12px; border-radius: 2px; background: var(--pale); }
+#controls button:hover { background: #fff; }
+#controls #play { min-width: 76px; background: var(--ink); color: var(--pale); }
+#controls label { grid-column: span 2; display: flex; align-items: center; gap: 8px; }
+
+input[type="range"] { flex: 1; width: 60px; height: 24px; appearance: none; background: none; cursor: pointer; }
+input[type="range"]::-webkit-slider-runnable-track { height: 3px; background: var(--ink); }
+input[type="range"]::-moz-range-track { height: 3px; background: var(--ink); }
+input[type="range"]::-webkit-slider-thumb { appearance: none; width: 12px; height: 22px; margin-top: -10px; border-radius: 2px; background: var(--ink); }
+input[type="range"]::-moz-range-thumb { width: 12px; height: 22px; border: 0; border-radius: 2px; background: var(--ink); }
+
+@media (max-width: 1180px) {
+  body { padding-left: 10px; padding-right: 10px; }
+  /* Room for two lines at all times, so that a longer note does not move the world. */
+  #note { height: calc(2.5em + 6px); display: flex; align-items: flex-end; justify-content: flex-end; }
+  footer { flex-direction: column; align-items: stretch; gap: 12px; }
+  #rack { display: grid; grid-template-columns: repeat(16, 1fr); }
+  .tube { width: auto; }
+  #controls { grid-template-columns: repeat(4, 1fr) 2fr 2fr; }
+  #controls label { grid-column: auto; padding-left: 10px; }
+}
+
+/* A phone held upright: two shelves of tubes, and controls a thumb can hit. */
+@media (max-width: 760px) {
+  body { gap: 10px; }
+  header { flex-wrap: wrap; gap: 6px 14px; }
+  nav { flex: 1; overflow-x: auto; scrollbar-width: none; }
+  nav button { padding: 10px 6px 6px; }
+  #note { flex: 1 0 100%; height: 2.5em; padding: 0; display: block; text-align: left; }
+  #rack { grid-template-columns: repeat(8, 1fr); background: none; }
+  .tube { padding-top: 6px; font-size: 12px; }
+  .tube canvas { width: 24px; height: 34px; margin-bottom: 2px; }
+  .tube[aria-pressed="true"] canvas { transform: translateY(-5px); }
+  .tube kbd { display: none; }
+  #controls { grid-template-columns: repeat(4, 1fr); }
+  #controls button { min-width: 0; height: 44px; }
+  #controls label { grid-column: span 2; padding: 0; }
+  input[type="range"] { height: 40px; }
+  input[type="range"]::-webkit-slider-thumb { width: 18px; height: 28px; margin-top: -13px; }
+}
+
+/* A phone on its side: the world on the left, everything else on the right. */
+@media (max-height: 500px) {
+  body { display: grid; grid-template: "slide header" auto "slide footer" 1fr / 1fr 340px; gap: 6px 14px; }
+  #slide { grid-area: slide; height: 100%; }
+  header { grid-area: header; flex-wrap: wrap; gap: 0 12px; min-width: 0; }
+  nav { flex: 1 0 100%; overflow-x: auto; scrollbar-width: none; }
+  #note { flex: 1; height: 2.5em; padding: 0; display: block; text-align: left; font-size: 13px; }
+  footer { grid-area: footer; gap: 6px; justify-content: space-between; }
+  #rack { grid-template-columns: repeat(8, 1fr); background: none; }
+  .tube { width: auto; padding-top: 5px; font-size: 11px; }
+  .tube canvas { width: 22px; height: 28px; margin-bottom: 0; }
+  .tube[aria-pressed="true"] canvas { transform: translateY(-4px); }
+  .tube kbd { display: none; }
+  #controls { grid-template-columns: repeat(4, 1fr); gap: 4px 6px; }
+  #controls button { min-width: 0; height: 40px; padding: 0; }
+  #controls label { grid-column: span 2; padding: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * { animation: none !important; transition: none !important; }
+}

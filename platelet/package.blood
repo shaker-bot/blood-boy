@@ -1,5 +1,7 @@
+/// A falling-sand toy. The simulation is compiled to WebAssembly and runs in the browser.
 Package {
     name: "platelet"
     version: "0.1.0"
     entry: "platelet.main"
+    ffi: Ffi { symbols: ["platelet_*"] }
 }

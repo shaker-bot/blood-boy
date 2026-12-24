@@ -1,0 +1,73 @@
+/// The chemistry: one table that says what two touching cells turn into.
+namespace platelet
+
+@derive(Copy, Eq, Show)
+pub struct Pair {
+    pub a: Kind
+    pub b: Kind
+}
+
+/// What becomes of `a` and `b` when `a` touches `b`. The hot or hungry side is always `a`.
+/// `roll` is a random number; slow reactions only happen on some rolls.
+pub fn touch(a: Kind, b: Kind, roll: u32) -> Pair {
+    let same = Pair { a, b }
+    match a {
+        .Fire => match b {
+            .Water => Pair { a: .Air, b: .Steam }
+            .Oil => Pair { a, b: .Fire }
+            .Plant if roll % 6 == 0 => Pair { a, b: .Fire }
+            .Wood if roll % 12 == 0 => Pair { a, b: .Ember }
+            .Blood if roll % 8 == 0 => Pair { a, b: .Scab }
+            _ => same
+        }
+        .Ember => match b {
+            // Half of what was burning is saved. The rest is charcoal, and floats away.
+            .Water => Pair { a: if roll % 2 == 0 { .Wood } else { .Ash }, b: .Steam }
+            .Air if roll % 4 == 0 => Pair { a, b: .Fire }
+            .Oil | .Plant => Pair { a, b: .Fire }
+            .Wood if roll % 90 == 0 => Pair { a, b: .Ember }
+            _ => same
+        }
+        .Lava => match b {
+            .Water => Pair { a: .Stone, b: .Steam }
+            .Oil | .Plant => Pair { a, b: .Fire }
+            .Wood if roll % 8 == 0 => Pair { a, b: .Ember }
+            .Sand if roll % 24 == 0 => Pair { a, b: .Glass }
+            .Blood => Pair { a, b: .Scab }
+            .Acid | .Ash => Pair { a, b: .Smoke }
+            .Scab if roll % 40 == 0 => Pair { a, b: .Smoke }
+            .Air if roll % 500 == 0 => Pair { a, b: .Fire }
+            _ => same
+        }
+        .Acid => {
+            let slow: u32 = match b {
+                .Plant | .Ash => 4
+                .Blood | .Scab => 8
+                .Sand | .Wood | .Ember => 14
+                .Stone => 30
+                .Water => 60
+                _ => return same
+            }
+            if roll % slow != 0 { return same }
+            if b is .Water { return Pair { a: .Water, b } }
+            // One cell of acid eats about three cells before it is spent.
+            let spent = (roll >> 16) % 3 == 0
+            Pair { a: if spent { .Air } else { a }, b: if spent { .Smoke } else { .Air } }
+        }
+        .Water => match b {
+            .Scab if roll % 900 == 0 => Pair { a, b: .Blood }
+            _ => same
+        }
+        _ => same
+    }
+}
+
+/// What a cell leaves behind when its clock runs out.
+pub fn remains(k: Kind, roll: u32) -> Kind {
+    match k {
+        .Steam => .Water
+        .Fire => if roll % 3 == 0 { .Smoke } else { .Air }
+        .Ember => if roll % 3 == 0 { .Ash } else { .Smoke }
+        _ => .Air
+    }
+}
