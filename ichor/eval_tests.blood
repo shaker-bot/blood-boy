@@ -1,0 +1,360 @@
+/// Tests for what programs compute, how they fail, and that nothing brings ichor itself down.
+namespace ichor
+
+/// Nobody to print to, and nobody to press Ctrl-C.
+layer World.Silent: World {
+    fn print(_line: str) fails { std.sys.IoError } {}
+    fn interrupted() -> bool { false }
+}
+
+/// Runs a whole program. Answers its last value as text, or what went wrong, a colon, and the
+/// exact piece of source the error points at.
+priv fn outcome(text: str) -> str needs { World } { bounded(text, Limits {}) }
+
+priv fn bounded(text: str, limits: Limits) -> str needs { World } {
+    let s = Session.new(limits)
+    try { let v = s.run("test", 1, text)?; s.show(v)? } catch {
+        std.sys.IoError { kind, .. } => "$kind"
+        e => "${e.message}: ${text[e.span.from..e.span.to]}"
+    }
+}
+
+/// Whether a session refuses to run `text`.
+priv fn refuses(mut s: Session, text: str) -> bool needs { World } {
+    try { let _ = s.run("test", 1, text)?; false } catch { std.sys.IoError { .. } => false, Problem { .. } => true }
+}
+
+priv fn failures(cases: Vec<(str, str)>) -> str needs { World } {
+    let wrong = ""
+    for c in cases { compare(mut wrong, c.0, outcome(c.0), c.1) }
+    wrong
+}
+
+test "values" {
+    provide { World.Silent } {
+        assert failures([
+            ("", "nothing"), ("1_000_000", "1000000"), ("nothing", "nothing"), ("\"a\\tb\" ", "\"a\\tb\""), ("[1, [\"a\", true], []]", "[1, [\"a\", true], []]"),
+            ("[0, ..[1, 2], ..[], 3]", "[0, 1, 2, 3]"), ("\"{1 + 1} and {[\"x\"]} and {\"y\"}\"", "\"2 and [\\\"x\\\"] and y\""), ("\"\\{}\"", "\"\\{}\""),
+            ("map", "map"), ("(a, b) -> a + b * 2", "(a, b) -> a + b * 2"), ("let f(n) = n; f", "n -> n"), ("\"\\u{1f980}\"", "\"🦀\""),
+            ("if false { 1 }", "nothing"), ("{ let a = 1; a + 1 }", "2"), ("{}", "nothing"), ("let x = 1", "nothing"),
+        ]) == ""
+    }
+}
+
+test "different kinds of value are never equal" {
+    provide { World.Silent } {
+        assert failures([
+            ("1 == \"1\"", "false"), ("[] == nothing", "false"), ("[1, [2]] == [1, [2]]", "true"), ("[1, 2] == [1]", "false"), ("\"a\" != \"b\"", "true"),
+            ("true == true", "true"), ("nothing == nothing", "true"), ("map == map", "true"), ("map == filter", "false"),
+            ("\"apple\" < \"banana\"", "true"), ("\"b\" <= \"a\"", "false"),
+        ]) == ""
+    }
+}
+
+test "closures keep the values they were made with" {
+    provide { World.Silent } {
+        assert failures([
+            ("let adder(n) = x -> x + n\nlet a = adder(1)\nlet b = adder(10)\n[a(1), b(1)]", "[2, 11]"),
+            ("let make() = { let n = 1; let f = () -> n; let n = 2; [f(), n] }\nmake()", "[1, 2]"),
+            ("let f(a) = b -> c -> [a, b, c]\nf(1)(2)(3)", "[1, 2, 3]"),
+            ("let f(n) = { let g(k) = if k == 0 { n } else { g(k - 1) }; g(3) }\nf(7)", "7"),
+            ("range(3) |> map(i -> j -> i * j) |> map(f -> f(10))", "[0, 10, 20]"),
+            ("let compose(f, g) = x -> g(f(x))\ncompose(len, str)([1, 2])", "\"2\""),
+            // Slots are used again once a block is over. The closure has its own copy.
+            ("let f() = { let g = { let a = 1; () -> a }; let b = 2; g() + b }\nf()", "3"),
+        ]) == ""
+    }
+}
+
+test "functions at the top can mention each other in any order" {
+    provide { World.Silent } {
+        assert outcome("let even?(n) = if n == 0 { true } else { odd?(n - 1) }\nlet odd?(n) = if n == 0 { false } else { even?(n - 1) }\neven?(100_001)") == "false"
+        assert outcome("let f() = later\nf()\nlet later = 1") == "`later` has no value yet: later"
+    }
+}
+
+test "a second let at the top replaces the first for everyone" {
+    provide { World.Silent } {
+        assert outcome("let x = 1\nlet f() = x\nlet x = x + 1\nf()") == "2"
+        // Inside a function it only covers what comes after it.
+        assert outcome("let f() = { let x = 1; let g() = x; let x = 2; [g(), x] }\nf()") == "[1, 2]"
+    }
+}
+
+test "a call in the last place never runs out of room" {
+    provide { World.Silent } {
+        assert outcome("let count(n, total) = if n == 0 { total } else { count(n - 1, total + n) }\ncount(300_000, 0)") == "45000150000"
+        assert outcome("let go(n) = match n { 0 => \"done\", _ => { let m = n - 1; go(m) } }\ngo(100_000)") == "\"done\""
+        // The new arguments are worked out before the old ones are overwritten.
+        assert outcome("let swap(a, b, n) = if n == 0 { [a, b] } else { swap(b, a, n - 1) }\nswap(1, 2, 100_001)") == "[2, 1]"
+    }
+}
+
+test "match takes lists apart" {
+    provide { World.Silent } {
+        let shape = "let shape(v) = match v {\n  [] => \"empty\"\n  [x] => \"one {x}\"\n  [x, ..] if x == 0 => \"starts with 0\"\n  [a, ..middle, z] => \"{a} {middle} {z}\"\n  \"hi\" => \"greeting\"\n  -1 => \"minus one\"\n  nothing => \"nothing\"\n  _ => \"other\"\n}\n"
+        let cases: Vec<(str, str)> = [
+            ("[]", "empty"), ("[5]", "one 5"), ("[0, 1]", "starts with 0"), ("[1, 2]", "1 [] 2"), ("[1, 2, 3, 4]", "1 [2, 3] 4"),
+            ("\"hi\"", "greeting"), ("\"ho\"", "other"), ("-1", "minus one"), ("nothing", "nothing"), ("map", "other"),
+        ]
+        let wrong = ""
+        for c in cases { compare(mut wrong, c.0, outcome("${shape}shape(${c.0})"), "\"${c.1}\"") }
+        assert wrong == ""
+        assert failures([
+            ("let [a, [b, ..], ..rest] = [1, [2, 3], 4, 5]; [a, b, rest]", "[1, 2, [4, 5]]"),
+            ("let [a, b] = [1]", "`let` needs something shaped like `[a, b]`, but this is a list of 1 item: [1]"),
+            ("match 5 { 1 => 2 }", "no case fits the number 5: 5"),
+        ]) == ""
+    }
+}
+
+test "built-ins" {
+    provide { World.Silent } {
+        assert failures([
+            ("range(3)", "[0, 1, 2]"), ("range(2, 5)", "[2, 3, 4]"), ("range(5, 2)", "[]"), ("range(-2, 1)", "[-2, -1, 0]"),
+            ("[3, 1, 2] |> sort", "[1, 2, 3]"), ("sort([\"b\", \"a\"])", "[\"a\", \"b\"]"), ("sort([])", "[]"), ("reverse([1, 2, 3])", "[3, 2, 1]"),
+            ("fold([1, 2, 3], \"\", (a, x) -> \"{x}{a}\")", "\"321\""), ("filter(range(10), n -> n % 3 == 0)", "[0, 3, 6, 9]"), ("sum([])", "0"),
+            ("zip([1, 2, 3], [\"a\", \"b\"])", "[[1, \"a\"], [2, \"b\"]]"), ("take([1, 2, 3], 2)", "[1, 2]"), ("take([1], 9)", "[1]"), ("drop([1, 2, 3], 2)", "[3]"), ("drop([1], 9)", "[]"),
+            ("set([1, 2, 3], 1, \"x\")", "[1, \"x\", 3]"), ("let a = [1, 2]; let b = set(a, 0, 9); [a, b]", "[[1, 2], [9, 2]]"),
+            ("has?([1, [2]], [2])", "true"), ("has?(\"hello\", \"ell\")", "true"), ("has?([], 1)", "false"),
+            ("repeat(\"ab\", 3)", "\"ababab\""), ("repeat([0], 3)", "[0, 0, 0]"), ("repeat([], 4_000_000_000)", "[]"), ("repeat(\"\", 4_000_000_000)", "\"\""),
+            ("chars(\"né🦀\")", "[\"n\", \"é\", \"🦀\"]"), ("len(\"né🦀\")", "3"), ("\"né🦀\"[2]", "\"🦀\""), ("split(\"a,b,,c\", \",\")", "[\"a\", \"b\", \"\", \"c\"]"),
+            ("join([1, \"a\", [\"b\"]], \"-\")", "\"1-a-[\\\"b\\\"]\""), ("code(\"é\")", "233"), ("char(233)", "\"é\""), ("min(2, -3)", "-3"), ("max(2, -3)", "2"),
+            ("int(\" -42 \")", "-42"), ("int(\"-9223372036854775808\")", "-9223372036854775808"), ("str([1])", "\"[1]\""), ("each([1], str)", "nothing"),
+            ("[len, sum] |> map(f -> f([4, 5]))", "[2, 9]"), ("[[1, 2], [3]] |> map(len)", "[2, 1]"),
+        ]) == ""
+    }
+}
+
+test "runtime errors point at the exact spot" {
+    provide { World.Silent } {
+        assert failures([
+            ("let avg(xs) = sum(xs) / len(xs)\navg([])", "you can't divide by zero: len(xs)"), ("7 % (1 - 1)", "you can't divide by zero: 1 - 1"),
+            ("1 + 9223372036854775807", "1 + 9223372036854775807 doesn't fit in a number: 1 + 9223372036854775807"),
+            ("-9223372036854775808 / -1", "-9223372036854775808 / -1 doesn't fit in a number: -9223372036854775808 / -1"),
+            ("-9223372036854775808 % -1", "0"), ("let n = -9223372036854775808; -n", "0 - -9223372036854775808 doesn't fit in a number: -n"),
+            ("sum([9223372036854775807, 1])", "this sum doesn't fit in a number: sum([9223372036854775807, 1])"),
+            ("2 * (3 + \"4\")", "`+` needs two numbers, but this is the text \"4\": \"4\""), ("\"a\" ++ 1", "`++` needs two texts or two lists, but this is the number 1: 1"),
+            ("1 < \"a\"", "`<` needs two numbers or two texts, but this is the text \"a\": \"a\""), ("[1] < [2]", "`<` needs two numbers or two texts, but this is a list of 1 item: [1]"),
+            ("1 ++ 2", "`++` joins texts or lists, not numbers: 1 ++ 2"), ("-true", "`-` needs a number, but this is `true`: true"),
+            ("if 1 { 2 }", "`if` needs `true` or `false`, but this is the number 1: 1"), ("true and 1", "`and` needs `true` or `false`, but this is the number 1: 1"),
+            ("[1, 2][2]", "there is no item 2: 2"), ("[1, 2][-1]", "there is no item -1: -1"), ("\"\"[0]", "there is no character 0: 0"), ("5[0]", "only lists and texts have items, but this is the number 5: 5"),
+            ("[1][\"a\"]", "an item is picked by number, but this is the text \"a\": \"a\""), ("[..5]", "`..` pours out a list, but this is the number 5: 5"),
+            ("let f(a, b) = a\nf(1)", "`f` takes 2 values (a, b), but got 1: f(1)"), ("map([1], (a, b) -> a)", "this function takes 2 values (a, b), but `map` gives it 1: map([1], (a, b) -> a)"),
+            ("5(1)", "only functions can be called, but this is the number 5: 5"), ("map([1])", "`map` takes 2 values (list, f), but got 1: map([1])"), ("map([1], 2)", "`map` needs a function here, but this is the number 2: 2"),
+            ("set([1], 1, 0)", "there is no item 1: 1"), ("take([1], -1)", "you can't have -1 of something: -1"), ("int(\"4x\")", "I can't read the text \"4x\" as a number: \"4x\""),
+            ("int(\"9223372036854775808\")", "I can't read the text \"9223372036854775808\" as a number: \"9223372036854775808\""), ("char(55296)", "no character has the number 55296: 55296"),
+            ("sort([1, \"a\"])", "`sort` needs all numbers or all texts, but this list has the text \"a\" in it: [1, \"a\"]"), ("split(\"a\", \"\")", "`split` needs something to cut at, but this text is empty: \"\""),
+            ("[1] |> filter(x -> x)", "`filter` needs a function that gives `true` or `false`, but this is the number 1: x -> x"),
+        ]) == ""
+    }
+}
+
+/// The words beside the carets.
+priv fn label(text: str) -> str needs { World } {
+    let s = Session.new(Limits {})
+    try { let _ = s.run("test", 1, text)?; "" } catch { std.sys.IoError { kind, .. } => "$kind", e => e.label }
+}
+
+test "a misspelt name gets the nearest one" {
+    provide { World.Silent } {
+        let cases: Vec<(str, str)> = [
+            ("pritn(1)", "did you mean `print`?"), ("lenght([])", "did you mean `len`?"), ("length([])", "did you mean `len`?"), ("println(1)", "did you mean `print`?"),
+            ("let average(x) = x\naverge(1)", "did you mean `average`?"), ("let f(first, second) = secnod\nf(1, 2)", "did you mean `second`?"),
+            ("zebra", "unknown name"), ("q", "unknown name"), ("quit", "did you mean `:quit`?"),
+        ]
+        let wrong = ""
+        for c in cases { compare(mut wrong, c.0, label(c.0), c.1) }
+        assert wrong == ""
+    }
+}
+
+test "a typo is found before anything runs" {
+    let s = Session.new(Limits {})
+    provide { std.sys.Stdio.Capture } {
+        provide { World.Plain } { assert refuses(mut s, "print(1)\nif false { oops }") }
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+// ---- limits
+
+/// Programs that wait for themselves through every part of the evaluator that can wait.
+const DEEP: [str; 23] = [
+    "let f(n) = 1 + f(n + 1)\nf(0)", "let g(x) = x\nlet f(n) = g(f(n + 1))\nf(0)", "let f(n) = { let x = f(n + 1); x }\nf(0)", "let f(n) = { f(n + 1); 1 }\nf(0)",
+    "let f(n) = map([n], f)\nf(0)", "let f(n) = filter([n], f)\nf(0)", "let f(a, n) = fold([n], a, f)\nf(0, 0)", "let f(n) = each([n], f)\nf(0)", "let f(n) = [f(n + 1)]\nf(0)",
+    "let f(n) = [..f(n + 1)]\nf(0)", "let f(n) = \"{f(n + 1)}\"\nf(0)", "let f(n) = [1][f(n + 1)]\nf(0)", "let f(n) = if f(n + 1) { 1 }\nf(0)", "let f(n) = match n { x if f(n + 1) => 1 }\nf(0)",
+    "let f(n) = match f(n + 1) { _ => 2 }\nf(0)", "let f(n) = true and f(n + 1)\nf(0)", "let f(n) = not f(n + 1)\nf(0)", "let f(n) = -f(n + 1)\nf(0)", "let f(n) = f(n + 1)(1)\nf(0)", "let f(n) = print(f(n + 1))\nf(0)",
+    "let f(n) = fold([f], [n], map)\nf(0)", "let f(n) = fold([f], [n], filter)\nf(0)", "let f(n) = not (true and f(n + 1))\nf(0)",
+]
+
+test "recursion without end becomes an error, whatever is waiting" {
+    provide { World.Silent } {
+        let wrong = ""
+        for d in DEEP {
+            let out = outcome(d)
+            if !out.starts_with("this went too deep, with ") { wrong.push("$d: $out\n\n") }
+        }
+        assert wrong == ""
+    }
+}
+
+test "there is room for the biggest job at the deepest point" {
+    provide { World.Silent } {
+        // 1,400 of 1,500 levels down, write out a function as tall as they come.
+        let tall = "${"[".repeat(190)}x${"]".repeat(190)}"
+        assert outcome("let tall = x -> $tall\nlet down(n) = if n == 0 { len(str(tall)) } else { true and down(n - 1) == 0 }\ndown(700)") == "false"
+        assert outcome("let down(n) = if n == 0 { 0 } else { true and down(n - 1) == 0 }\ndown(750)").starts_with("this went too deep")
+    }
+}
+
+test "a loop without end becomes an error" {
+    provide { World.Silent } {
+        let few = Limits { steps: 1_000_000, ..Limits {} }
+        assert bounded("let spin(n) = spin(n + 1)\nspin(0)", few) == "this ran for 1,000,000 steps without finishing, so I stopped it: spin(n + 1)"
+        // Work that isn't a call counts as well: ten rounds over half a million letters.
+        for work in ["t == t", "t < t", "t[0] == t[1]", "len(t) > 0", "has?(t, \"b\")", "len([..chars(t)]) > 0"] {
+            assert bounded("let t = repeat(\"a\", 500_000)\nlet go(n) = if n == 0 { 0 } else { let _ = $work; go(n - 1) }\ngo(10)", few).starts_with("this ran for 1,000,000 steps")
+        }
+    }
+}
+
+test "lists that nest too deep are refused however they are made" {
+    provide { World.Silent } {
+        for step in ["[s]", "[1] ++ [s]", "set([1, 2], 0, s)", "repeat([s], 2)", "[1, ..[s]]", "zip([s], [1])", "map([s], x -> [x])", "[s] |> reverse"] {
+            let out = outcome("let f(n, s) = if n == 0 { s } else { f(n - 1, $step) }\nstr(f(100_000, 1))")
+            assert out.starts_with("lists can only nest 200 deep: ")
+        }
+    }
+}
+
+test "a program that wants all the memory gets an error" {
+    provide { World.Silent } {
+        let limits = Limits { bytes: 4_194_304, ..Limits {} }
+        let wrong = ""
+        for text in [
+            "range(100_000_000_000)", "range(-9223372036854775808, 9223372036854775807)", "repeat(\"ab\", 4_000_000_000)", "repeat([1], 4_000_000_000)",
+            "let f(s) = f(s ++ s)\nf(\"ab\")", "let f(s) = f(s ++ s)\nf([1])", "let f(s) = f([..s, ..s])\nf([1])", "let f(s) = f(\"{s}{s}\")\nf(\"ab\")", "let f(s) = f([s, 1])\nf(1) |> len",
+            // A list of a list twice over takes little room, but writing it out would take 2 to the 100.
+            "let f(n, x) = if n == 0 { x } else { f(n - 1, [x, x]) }\nstr(f(100, 1))",
+        ] {
+            let out = bounded(text, limits)
+            if !out.starts_with("this needs more than the 4 MB of memory a program may use") && !out.starts_with("lists can only nest 200 deep") { wrong.push("$text: $out\n\n") }
+        }
+        assert wrong == ""
+    }
+}
+
+test "comparing nested lists that share everything stops as well" {
+    provide { World.Silent } {
+        let few = Limits { steps: 1_000_000, ..Limits {} }
+        assert bounded("let f(n, x) = if n == 0 { x } else { f(n - 1, [x, x]) }\nf(100, 1) == f(100, 1)", few).starts_with("this ran for 1,000,000 steps")
+    }
+}
+
+test "an error leaves nothing behind that could upset the next program" {
+    let s = Session.new(Limits { bytes: 8_388_608, ..Limits {} })
+    provide { World.Silent } {
+        let _ = s.run("a", 1, "let keep = [1, \"two\", n -> [n, keep]]")?
+        for text in ["let f(n) = 1 + f(n)\nf(1)", "let g(s) = g(s ++ s)\ng(\"ab\")", "let h = 1 / 0", "let broken = oops", "((("] { assert refuses(mut s, text) }
+        let v = s.run("c", 1, "[take(keep, 2), len(keep[2](5)), sum(range(1000))]")?
+        assert s.show(v)? == "[[1, \"two\"], 2, 499500]"
+        // `broken` was never read all the way through, so it isn't a name. `h` is, without a value.
+        assert refuses(mut s, "broken")
+        assert try { let _ = s.run("e", 1, "broken")?; "" } catch { std.sys.IoError { kind, .. } => "$kind", e => e.message } == "nothing here is called `broken`"
+        assert outcome("let h = 1 / 0") == "you can't divide by zero: 0"
+    }
+}
+
+test "tidying up keeps what is still in use" {
+    provide { World.Silent } {
+        // Every round makes a megabyte of garbage. Without tidying up this needs 60 MB.
+        let round = "let junk = range(60_000)\nlet names = names ++ [\"n{len(names)}\"]\nlet f = { let old = f; let n = len(names); () -> old() + n }\n"
+        let text = "let names = []\nlet f = () -> 0\n${round.repeat(60)}[len(names), names[0], names[59], f(), len(junk)]"
+        assert bounded(text, Limits { bytes: 16_777_216, ..Limits {} }) == "[60, \"n0\", \"n59\", 1830, 60000]"
+    }
+}
+
+test "lists and texts that share storage don't see each other's changes" {
+    provide { World.Silent } {
+        assert failures([
+            ("let a = [1]\nlet b = a ++ [2]\nlet c = a ++ [3]\n[a, b, c]", "[[1], [1, 2], [1, 3]]"),
+            ("let a = \"x\"\nlet b = a ++ \"y\"\nlet c = a ++ \"z\"\n[a, b, c]", "[\"x\", \"xy\", \"xz\"]"),
+            ("let [first, ..rest] = [1, 2, 3]\nlet more = rest ++ [4]\nlet other = rest ++ [5]\n[rest, more, other]", "[[2, 3], [2, 3, 4], [2, 3, 5]]"),
+            ("let a = [1, 2]\nlet b = a ++ a\nb ++ b", "[1, 2, 1, 2, 1, 2, 1, 2]"),
+            ("let f(n, out) = if n == 0 { out } else { f(n - 1, out ++ \"é\") }\nlen(f(50_000, \"\"))", "50000"),
+        ]) == ""
+    }
+}
+
+// ---- against other programs
+
+test "arithmetic agrees with Python" {
+    provide { std.sys.Host, World.Silent } {
+        let wrong = ""
+        let count: u64 = 0
+        for line in std.sys.Fs.read_text("ichor/tests/arithmetic.txt")?.lines() {
+            let split = line.find(" => ")?
+            let source = line[0..split].clone()
+            let out = outcome(source)
+            let got = if out.starts_with("you can't divide by zero") { "zero" } else if out.replace("doesn't fit in a number", "") != out { "overflow" } else { out }
+            compare(mut wrong, source, got, line[split + 4..].clone())
+            count += 1
+        }
+        assert count == 400
+        assert wrong == ""
+    }
+}
+
+test "every example prints exactly what it should" {
+    provide { std.sys.Host } {
+        for name in ["brain", "fizzbuzz", "mandelbrot", "primes", "quicksort", "sierpinski"] {
+            let source = std.sys.Fs.read_text("ichor/examples/$name.ich")?
+            let want = std.sys.Fs.read_text("ichor/examples/$name.out")?
+            provide { std.sys.Stdio.Capture } {
+                let s = Session.new(Limits {})
+                let _ = provide { World.Plain } { s.run(name, 1, source)? }
+                assert std.sys.Stdio.Capture.stdout_text()? == want
+            }
+        }
+    }
+}
+
+test "the page in the README is true" {
+    provide { std.sys.Host } {
+        let readme = std.sys.Fs.read_text("ichor/README.md")?
+        let from = readme.find("# Everything is an expression")?
+        let page = readme[from..readme.find_from("```", from)?].clone()
+        provide { std.sys.Stdio.Capture } {
+            let s = Session.new(Limits {})
+            provide { World.Plain } {
+                let _ = s.run("README.md", 1, "$page\nprint(range(1, 6) |> map(double) |> fold(0, add))\nprint(largest([3, 9, 2]))\ncountdown(2)")?
+            }
+            assert std.sys.Stdio.Capture.stdout_text()? == "hello world, 2 + 2 is 4\n30\n9\n2\n1\n"
+        }
+    }
+}
+
+// ---- random programs
+
+/// Runs a random tree. Any answer will do, as long as there is one.
+priv fn answers(text: str) -> bool needs { World } { bounded(text, Limits { steps: 200_000, bytes: 1_048_576, ..Limits {} }) != "" }
+
+test "random words never bring the evaluator down" {
+    provide { World.Silent } {
+        verify.property(seed: 5, trials: 5000) { mut t => answers(soup(mut t)) }
+    }
+}
+
+test "random programs never bring the evaluator down" {
+    provide { World.Silent } {
+        verify.property(seed: 6, trials: 6000) { mut t =>
+            let ast = Ast {}
+            let top = grow(mut ast, mut t, 5)
+            // The random names are built-ins and values of every kind here, so more of it runs.
+            let names = "let a = [3, 1, 2]\nlet b = 9223372036854775807\nlet done? = map\nlet long_name = \"né\"\nlet if_not = (x, y) -> [x, y]\nlet x2 = x -> x\n"
+            t.show("program", ast.show(top))
+            answers("$names${ast.show(top)}")
+        }
+    }
+}

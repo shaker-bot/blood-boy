@@ -1,0 +1,406 @@
+/// Every function ichor comes with. `:help`, argument checks and typo hints all read this one table.
+namespace ichor
+
+@derive(Copy, Eq, Show)
+pub enum Does { Print, Str, Int, Len, Range, Map, Filter, Fold, Each, Sum, Sort, Reverse, Zip, Take, Drop, Set, Has, Repeat, Chars, Split, Join, Code, Char, Min, Max }
+
+/// `least` and `most` are how many arguments it takes.
+pub struct Builtin {
+    pub does: Does
+    pub name: str
+    pub params: str
+    pub least: u64
+    pub most: u64
+    pub says: str
+}
+
+pub const BUILTINS: [Builtin; 25] = [
+    Builtin { does: .Print, name: "print", params: "value", least: 1, most: 1, says: "write a line" },
+    Builtin { does: .Str, name: "str", params: "value", least: 1, most: 1, says: "any value as text" },
+    Builtin { does: .Int, name: "int", params: "text", least: 1, most: 1, says: "read a number from text" },
+    Builtin { does: .Len, name: "len", params: "list or text", least: 1, most: 1, says: "how many items or characters" },
+    Builtin { does: .Range, name: "range", params: "from, to", least: 1, most: 2, says: "numbers from `from` up to but not including `to`" },
+    Builtin { does: .Map, name: "map", params: "list, f", least: 2, most: 2, says: "f(x) for every x" },
+    Builtin { does: .Filter, name: "filter", params: "list, f", least: 2, most: 2, says: "every x where f(x) is true" },
+    Builtin { does: .Fold, name: "fold", params: "list, start, f", least: 3, most: 3, says: "combine everything with f(total, x)" },
+    Builtin { does: .Each, name: "each", params: "list, f", least: 2, most: 2, says: "call f(x) for every x, keep nothing" },
+    Builtin { does: .Sum, name: "sum", params: "list", least: 1, most: 1, says: "add up numbers" },
+    Builtin { does: .Sort, name: "sort", params: "list", least: 1, most: 1, says: "smallest first" },
+    Builtin { does: .Reverse, name: "reverse", params: "list", least: 1, most: 1, says: "last first" },
+    Builtin { does: .Zip, name: "zip", params: "list, list", least: 2, most: 2, says: "pair up two lists" },
+    Builtin { does: .Take, name: "take", params: "list, n", least: 2, most: 2, says: "the first n items" },
+    Builtin { does: .Drop, name: "drop", params: "list, n", least: 2, most: 2, says: "everything after the first n items" },
+    Builtin { does: .Set, name: "set", params: "list, i, value", least: 3, most: 3, says: "a copy with item i changed" },
+    Builtin { does: .Has, name: "has?", params: "list or text, x", least: 2, most: 2, says: "whether x is in it" },
+    Builtin { does: .Repeat, name: "repeat", params: "list or text, n", least: 2, most: 2, says: "n copies in a row" },
+    Builtin { does: .Chars, name: "chars", params: "text", least: 1, most: 1, says: "a list of its characters" },
+    Builtin { does: .Split, name: "split", params: "text, between", least: 2, most: 2, says: "cut text into a list" },
+    Builtin { does: .Join, name: "join", params: "list, between", least: 2, most: 2, says: "glue a list into text" },
+    Builtin { does: .Code, name: "code", params: "text", least: 1, most: 1, says: "the number of its first character" },
+    Builtin { does: .Char, name: "char", params: "number", least: 1, most: 1, says: "the character with that number" },
+    Builtin { does: .Min, name: "min", params: "a, b", least: 2, most: 2, says: "the smaller number" },
+    Builtin { does: .Max, name: "max", params: "a, b", least: 2, most: 2, says: "the bigger number" },
+]
+
+/// Where a call's arguments are: on the stack, from `mark` on.
+@derive(Copy)
+pub struct Given {
+    pub mark: u64
+    /// The node that made the call.
+    pub at: u64
+    /// False when another built-in made it, so the arguments have no source of their own.
+    pub direct: bool
+    /// The place of the function in `BUILTINS`.
+    pub which: u64 = 0
+}
+
+/// Calls built-in `f`. The ones that call back are kept apart from the rest, whose many small
+/// cases would otherwise take up stack every time a program recurses through `map`.
+pub fn builtin(ast: Ast, mut m: Machine, f: Value, given: Given) -> Value needs { World } fails { Halt } {
+    let .Builtin(which) = f else { fail not_a_function(ast, mut m, f, given) }
+    let g = Given { which: which.to_u64(), ..given }
+    let count = m.stack.len() - g.mark
+    if count < BUILTINS[g.which].least || count > BUILTINS[g.which].most { fail wrong_arguments(ast, mut m, g, count) }
+    match BUILTINS[g.which].does {
+        .Map => map(ast, mut m, g)?
+        .Filter => filter(ast, mut m, g)?
+        .Fold => fold(ast, mut m, g)?
+        .Each => each(ast, mut m, g)?
+        _ => plain(ast, mut m, g)?
+    }
+}
+
+@inline(never)
+priv fn plain(ast: Ast, mut m: Machine, g: Given) -> Value needs { World } fails { Halt } {
+    match BUILTINS[g.which].does {
+        .Range => range(ast, mut m, g)?
+        .Print => {
+            let line = shown(ast, mut m, g, 0)?
+            line.push("\n")
+            try { World.print(line)? } catch { e => { m.broken = .Some(e); fail Halt {} } }
+            .Nothing
+        }
+        .Str => if m.arg(g, 0) is .Text(_) { m.arg(g, 0) } else { let s = shown(ast, mut m, g, 0)?; m.new_text(ast, g.at, s)? }
+        .Int => int(ast, mut m, g)?
+        .Len => match m.arg(g, 0) {
+            .List(s) => .Number(s.len.to_i64())
+            .Text(s) => { m.spend(ast, g.at, s.len.to_u64())?; .Number(m.text(s).char_count().to_i64()) }
+            _ => { fail refuse(ast, mut m, g, 0, "a list or a text") }
+        }
+        .Sum => sum(ast, mut m, g)?
+        .Sort => sort(ast, mut m, g)?
+        .Reverse => { let all = copied(ast, mut m, g)?; all.reverse(); m.new_list(ast, g.at, all)? }
+        .Zip => zip(ast, mut m, g)?
+        .Take => { let s = list_arg(ast, mut m, g, 0)?; .List(Slice { len: count_arg(ast, mut m, g, 1, s.len)?, ..s }) }
+        .Drop => {
+            let s = list_arg(ast, mut m, g, 0)?
+            let n = count_arg(ast, mut m, g, 1, s.len)?
+            .List(Slice { home: s.home, from: s.from + n, len: s.len - n })
+        }
+        .Set => set(ast, mut m, g)?
+        .Has => has(ast, mut m, g)?
+        .Repeat => repeat(ast, mut m, g)?
+        .Chars => chars(ast, mut m, g)?
+        .Split => split(ast, mut m, g)?
+        .Join => join(ast, mut m, g)?
+        .Code => {
+            let s = text_arg(ast, mut m, g, 0)?
+            if s.len == 0 { fail m.halt(ast, arg_node(ast, g, 0), "an empty text has no first character") }
+            .Number(std.text.scalar_at(m.text(s), 0).to_i64())
+        }
+        .Char => {
+            let n = number_arg(ast, mut m, g, 0)?
+            if n < 0 || n > 0x10ffff || n >= 0xd800 && n < 0xe000 { fail m.halt(ast, arg_node(ast, g, 0), "no character has the number $n") }
+            m.new_text(ast, g.at, std.text.from_scalar(n.to_u32()))?
+        }
+        .Min => .Number(std.num.min(number_arg(ast, mut m, g, 0)?, number_arg(ast, mut m, g, 1)?))
+        .Max => .Number(std.num.max(number_arg(ast, mut m, g, 0)?, number_arg(ast, mut m, g, 1)?))
+        // `builtin` has already taken care of these.
+        .Map | .Filter | .Fold | .Each => .Nothing
+    }
+}
+
+// ---- arguments
+
+priv fn Machine.arg(m: Machine, g: Given, i: u64) -> Value { m.stack[g.mark + i] }
+
+/// The source of argument `i`, or the whole call when it has none.
+priv fn arg_node(ast: Ast, g: Given, i: u64) -> u64 {
+    if g.direct && ast.nodes[g.at] is .Call { args, .. } && i < args.len() { args[i] } else { g.at }
+}
+
+@inline(never)
+priv fn refuse(ast: Ast, mut m: Machine, g: Given, i: u64, wanted: str) -> Halt {
+    let name: view str = BUILTINS[g.which].name
+    not_this(ast, mut m, arg_node(ast, g, i), "`$name` needs $wanted here", m.arg(g, i))
+}
+
+@inline(never)
+priv fn wrong_arguments(ast: Ast, mut m: Machine, g: Given, count: u64) -> Halt {
+    let b: view Builtin = BUILTINS[g.which]
+    let takes = if b.least == b.most { plural(b.most, "value") } else { "${b.least} or ${plural(b.most, "value")}" }
+    let hint = if ast.nodes[g.at] is .Call { piped: true, .. } { "the value on the left of `|>` is the first one" } else { "" }
+    m.halt(ast, g.at, "`${b.name}` takes $takes (${b.params}), but got $count", hint: hint)
+}
+
+@inline(never)
+priv fn not_a_function(ast: Ast, mut m: Machine, f: Value, g: Given) -> Halt {
+    let at = if g.direct && ast.nodes[g.at] is .Call { func, .. } { func } else { g.at }
+    let what = m.describe(f)
+    m.halt(ast, at, "only functions can be called, but this is $what", hint: if f is .List(_) { "to pick an item, use [ ]" } else { "" })
+}
+
+priv fn list_arg(ast: Ast, mut m: Machine, g: Given, i: u64) -> Slice fails { Halt } {
+    if m.arg(g, i) is .List(s) { s } else { fail refuse(ast, mut m, g, i, "a list") }
+}
+
+priv fn text_arg(ast: Ast, mut m: Machine, g: Given, i: u64) -> Slice fails { Halt } {
+    if m.arg(g, i) is .Text(s) { s } else { fail refuse(ast, mut m, g, i, "a text") }
+}
+
+priv fn number_arg(ast: Ast, mut m: Machine, g: Given, i: u64) -> i64 fails { Halt } {
+    if m.arg(g, i) is .Number(n) { n } else { fail refuse(ast, mut m, g, i, "a number") }
+}
+
+/// A number of items: not negative, and cut down to `most`.
+priv fn count_arg(ast: Ast, mut m: Machine, g: Given, i: u64, most: u32) -> u32 fails { Halt } {
+    let n = number_arg(ast, mut m, g, i)?
+    if n < 0 { fail m.halt(ast, arg_node(ast, g, i), "you can't have $n of something") }
+    if n > most.to_i64() { most } else { n.to_u32() }
+}
+
+/// The list in the first argument, checked before anything is called with it.
+priv fn list_and_function(ast: Ast, mut m: Machine, g: Given, i: u64) -> Slice fails { Halt } {
+    let s = list_arg(ast, mut m, g, 0)?
+    if !(m.arg(g, i) is .Function(_) | .Builtin(_)) { fail refuse(ast, mut m, g, i, "a function") }
+    s
+}
+
+priv fn shown(ast: Ast, mut m: Machine, g: Given, i: u64) -> str needs { World } fails { Halt } {
+    let out = ""
+    let v = m.arg(g, i)
+    m.show(ast, g.at, v, mut out, false)?
+    out
+}
+
+/// A fresh copy of the list in the first argument.
+priv fn copied(ast: Ast, mut m: Machine, g: Given) -> Vec<Value> needs { World } fails { Halt } {
+    let s = list_arg(ast, mut m, g, 0)?
+    m.spend(ast, g.at, s.len.to_u64())?
+    m.reserve(ast, g.at, s.len.to_u64(), 16)?
+    let all: Vec<Value> = Vec.with_capacity(s.len.to_u64())
+    for v in m.items(s) { all.push(v) }
+    all
+}
+
+// ---- built-ins that call back
+
+/// `f(x)`, with `f` in argument `i`.
+priv fn call_with(ast: Ast, mut m: Machine, g: Given, i: u64, x: Value) -> Value needs { World } fails { Halt } {
+    let mark = m.stack.len()
+    m.stack.push(x)
+    let f = m.arg(g, i)
+    apply(ast, mut m, f, mark, g.at)?
+}
+
+priv fn map(ast: Ast, mut m: Machine, g: Given) -> Value needs { World } fails { Halt } {
+    let s = list_and_function(ast, mut m, g, 1)?
+    let out: Vec<Value> = []
+    for i in 0..s.len.to_u64() { let x = m.item(s, i); out.push(call_with(ast, mut m, g, 1, x)?) }
+    m.new_list(ast, g.at, out)?
+}
+
+priv fn filter(ast: Ast, mut m: Machine, g: Given) -> Value needs { World } fails { Halt } {
+    let s = list_and_function(ast, mut m, g, 1)?
+    let out: Vec<Value> = []
+    for i in 0..s.len.to_u64() {
+        let x = m.item(s, i)
+        let answer = call_with(ast, mut m, g, 1, x)?
+        let .Truth(keep) = answer else { fail not_this(ast, mut m, arg_node(ast, g, 1), "`filter` needs a function that gives `true` or `false`", answer) }
+        if keep { out.push(x) }
+    }
+    m.new_list(ast, g.at, out)?
+}
+
+priv fn fold(ast: Ast, mut m: Machine, g: Given) -> Value needs { World } fails { Halt } {
+    let s = list_and_function(ast, mut m, g, 2)?
+    let total = m.arg(g, 1)
+    for i in 0..s.len.to_u64() {
+        let mark = m.stack.len()
+        m.stack.push(total)
+        m.stack.push(m.item(s, i))
+        let f = m.arg(g, 2)
+        total = apply(ast, mut m, f, mark, g.at)?
+    }
+    total
+}
+
+priv fn each(ast: Ast, mut m: Machine, g: Given) -> Value needs { World } fails { Halt } {
+    let s = list_and_function(ast, mut m, g, 1)?
+    for i in 0..s.len.to_u64() { let x = m.item(s, i); let _ = call_with(ast, mut m, g, 1, x)? }
+    .Nothing
+}
+
+// ---- lists
+
+priv fn range(ast: Ast, mut m: Machine, g: Given) -> Value needs { World } fails { Halt } {
+    let one = m.stack.len() - g.mark == 1
+    let from: i64 = if one { 0 } else { number_arg(ast, mut m, g, 0)? }
+    let to = number_arg(ast, mut m, g, if one { 0 } else { 1 })?
+    if to <= from { return m.new_list(ast, g.at, [])? }
+    // A gap too wide for a number is far too wide for memory as well.
+    let count = (to.checked_sub(from) ?? std.i64.MAX).to_u64()
+    m.reserve(ast, g.at, count, 16)?
+    m.spend(ast, g.at, count)?
+    let all: Vec<Value> = Vec.with_capacity(count)
+    for i in 0..count { all.push(.Number(from + i.to_i64())) }
+    m.new_list(ast, g.at, all)?
+}
+
+priv fn sum(ast: Ast, mut m: Machine, g: Given) -> Value needs { World } fails { Halt } {
+    let s = list_arg(ast, mut m, g, 0)?
+    m.spend(ast, g.at, s.len.to_u64())?
+    let total: i64 = 0
+    for i in 0..s.len.to_u64() {
+        let v = m.item(s, i)
+        let .Number(n) = v else { fail mixed(ast, mut m, arg_node(ast, g, 0), "`sum` needs a list of numbers", v) }
+        let .Some(next) = (try total.checked_add(n)).ok() else { fail m.halt(ast, g.at, "this sum doesn't fit in a number") }
+        total = next
+    }
+    .Number(total)
+}
+
+@inline(never)
+priv fn mixed(ast: Ast, mut m: Machine, at: u64, wanted: str, v: Value) -> Halt {
+    let what = m.describe(v)
+    m.halt(ast, at, "$wanted, but this list has $what in it")
+}
+
+priv fn sort(ast: Ast, mut m: Machine, g: Given) -> Value needs { World } fails { Halt } {
+    let all = copied(ast, mut m, g)?
+    m.spend(ast, g.at, all.len() * 8)?
+    for v in all {
+        if v is .Text(s) { m.spend(ast, g.at, s.len.to_u64() * 8)? }
+        let fits = v is .Number(_) && all[0] is .Number(_) || v is .Text(_) && all[0] is .Text(_)
+        if fits { continue }
+        fail mixed(ast, mut m, arg_node(ast, g, 0), "`sort` needs all numbers or all texts", v)
+    }
+    all.sort_by { a, b =>
+        if a is .Number(x) && b is .Number(y) { x.cmp(y) }
+        else if a is .Text(x) && b is .Text(y) { m.text(x).cmp(m.text(y)) }
+        else { .Equal }
+    }
+    m.new_list(ast, g.at, all)?
+}
+
+priv fn zip(ast: Ast, mut m: Machine, g: Given) -> Value needs { World } fails { Halt } {
+    let a = list_arg(ast, mut m, g, 0)?
+    let b = list_arg(ast, mut m, g, 1)?
+    let out: Vec<Value> = []
+    for i in 0..std.num.min(a.len, b.len).to_u64() {
+        m.spend(ast, g.at, 1)?
+        let pair: Vec<Value> = [m.item(a, i), m.item(b, i)]
+        out.push(m.new_list(ast, g.at, pair)?)
+    }
+    m.new_list(ast, g.at, out)?
+}
+
+priv fn set(ast: Ast, mut m: Machine, g: Given) -> Value needs { World } fails { Halt } {
+    let all = copied(ast, mut m, g)?
+    let i = number_arg(ast, mut m, g, 1)?
+    if i < 0 || i.to_u64() >= all.len() { fail no_item(ast, mut m, arg_node(ast, g, 1), i, all.len(), "item") }
+    all[i.to_u64()] = m.arg(g, 2)
+    m.new_list(ast, g.at, all)?
+}
+
+priv fn has(ast: Ast, mut m: Machine, g: Given) -> Value needs { World } fails { Halt } {
+    let x = m.arg(g, 1)
+    match m.arg(g, 0) {
+        .Text(s) => {
+            let part = text_arg(ast, mut m, g, 1)?
+            m.spend(ast, g.at, s.len.to_u64())?
+            .Truth(m.text(s).contains(m.text(part)))
+        }
+        .List(s) => {
+            for i in 0..s.len.to_u64() { let v = m.item(s, i); if m.same(ast, g.at, v, x)? { return .Truth(true) } }
+            .Truth(false)
+        }
+        _ => { fail refuse(ast, mut m, g, 0, "a list or a text") }
+    }
+}
+
+priv fn repeat(ast: Ast, mut m: Machine, g: Given) -> Value needs { World } fails { Halt } {
+    let n = count_arg(ast, mut m, g, 1, std.u32.MAX)?.to_u64()
+    match m.arg(g, 0) {
+        .Text(s) => {
+            if s.len == 0 { return .Text(s) }
+            m.reserve(ast, g.at, n * s.len.to_u64(), 1)?
+            m.spend(ast, g.at, n * s.len.to_u64())?
+            let one = m.text(s).to_owned()
+            m.new_text(ast, g.at, one.repeat(n))?
+        }
+        .List(s) => {
+            m.reserve(ast, g.at, n * s.len.to_u64(), 16)?
+            m.spend(ast, g.at, n * s.len.to_u64())?
+            let all: Vec<Value> = Vec.with_capacity(n * s.len.to_u64())
+            if s.len > 0 { for _ in 0..n { for v in m.items(s) { all.push(v) } } }
+            m.new_list(ast, g.at, all)?
+        }
+        _ => { fail refuse(ast, mut m, g, 0, "a list or a text") }
+    }
+}
+
+// ---- texts
+
+priv fn int(ast: Ast, mut m: Machine, g: Given) -> Value fails { Halt } {
+    if m.arg(g, 0) is .Number(n) { return .Number(n) }
+    let s = text_arg(ast, mut m, g, 0)?
+    let digits: view str = m.text(s).trim_view()
+    let plain = std.text.skip_bytes(digits, if digits.starts_with("-") { 1 } else { 0 }) { b => std.text.is_ascii_digit(b) }
+    if plain == digits.len() && (try std.text.parse_i64(digits)).ok() is .Some(n) { return .Number(n) }
+    let what = m.describe(m.arg(g, 0))
+    fail m.halt(ast, arg_node(ast, g, 0), "I can't read $what as a number")
+}
+
+priv fn chars(ast: Ast, mut m: Machine, g: Given) -> Value needs { World } fails { Halt } {
+    let s = text_arg(ast, mut m, g, 0)?
+    m.spend(ast, g.at, s.len.to_u64())?
+    m.reserve(ast, g.at, s.len.to_u64(), 16)?
+    let all: Vec<Value> = []
+    let at: u64 = 0
+    while at < s.len.to_u64() {
+        let len = std.text.scalar_len(m.text(s).byte(at))
+        all.push(.Text(Slice { home: s.home, from: s.from + at.to_u32(), len: len.to_u32() }))
+        at += len
+    }
+    m.new_list(ast, g.at, all)?
+}
+
+priv fn split(ast: Ast, mut m: Machine, g: Given) -> Value needs { World } fails { Halt } {
+    let s = text_arg(ast, mut m, g, 0)?
+    let between = text_arg(ast, mut m, g, 1)?
+    if between.len == 0 { fail m.halt(ast, arg_node(ast, g, 1), "`split` needs something to cut at, but this text is empty", hint: "for a list of characters, use `chars`") }
+    m.spend(ast, g.at, s.len.to_u64())?
+    let all: Vec<Value> = []
+    let from: u64 = 0
+    loop {
+        let to = m.text(s).find_from(m.text(between), from) ?? s.len.to_u64()
+        m.reserve(ast, g.at, 1, 16)?
+        all.push(.Text(Slice { home: s.home, from: s.from + from.to_u32(), len: (to - from).to_u32() }))
+        if to == s.len.to_u64() { break }
+        from = to + between.len.to_u64()
+    }
+    m.new_list(ast, g.at, all)?
+}
+
+priv fn join(ast: Ast, mut m: Machine, g: Given) -> Value needs { World } fails { Halt } {
+    let s = list_arg(ast, mut m, g, 0)?
+    let between = text_arg(ast, mut m, g, 1)?
+    let out = ""
+    for i in 0..s.len.to_u64() {
+        if i > 0 { out.push(m.text(between)) }
+        let v = m.item(s, i)
+        m.show(ast, g.at, v, mut out, false)?
+    }
+    m.new_text(ast, g.at, out)?
+}

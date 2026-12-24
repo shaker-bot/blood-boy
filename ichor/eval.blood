@@ -1,0 +1,408 @@
+/// Runs a program by walking its tree.
+namespace ichor
+
+/// What a call comes to: a value already, or a function body still to run.
+@derive(Copy)
+priv enum Step {
+    Done(Value)
+    Go(u64)
+}
+
+/// The value of node `start`. A call in the last position goes round this loop again instead of
+/// one level deeper, so a function can loop for as long as it likes by calling itself.
+/// This is on the stack once for every level of recursion, so the work is done elsewhere.
+pub fn eval(ast: Ast, mut m: Machine, start: u64) -> Value needs { World } fails { Halt } {
+    let base = m.base
+    let running = m.running
+    let floor = m.stack.len()
+    let entered = false
+    m.depth += 1
+    if m.depth > m.limits.depth { fail too_deep(ast, mut m, start) }
+    let value: Value = loop (at: u64 = start) {
+        m.spend(ast, at, 1)?
+        match ast.nodes[at] {
+            .Block { body } => {
+                let .Some(last) = run_all_but_last(ast, mut m, body)? else { break .Nothing }
+                continue(last)
+            }
+            .If { cond, yes, no } => {
+                if truth(ast, mut m, cond, "`if`")? { continue(yes) }
+                let .Some(other) = no else { break .Nothing }
+                continue(other)
+            }
+            .Match { of, arms } => { continue(choose(ast, mut m, of, arms)?) }
+            .Call { func, args, .. } => {
+                match call(ast, mut m, func, args, at, mut entered)? {
+                    .Done(v) => { break v }
+                    .Go(body) => { continue(body) }
+                }
+            }
+            .Binary { op, left, right } => { break operate(ast, mut m, op, left, right, at)? }
+            .List { items } => { break list(ast, mut m, items, at)? }
+            _ => { break simple(ast, mut m, at)? }
+        }
+    }
+    if entered { finish(mut m, floor, base, running) }
+    m.depth -= 1
+    value
+}
+
+/// The less common nodes, none of which hand over to another one.
+@inline(never)
+priv fn simple(ast: Ast, mut m: Machine, at: u64) -> Value needs { World } fails { Halt } {
+    match ast.nodes[at] {
+        .Number(n) => .Number(n)
+        .Truth(b) => .Truth(b)
+        .Text(_) => .Text(m.literals[at])
+        .Name { place, .. } => look(ast, mut m, at, place)?
+        .Not { of } => .Truth(!truth(ast, mut m, of, "`not`")?)
+        .Negate { of } => negate(ast, mut m, of, at)?
+        .Index { of, at: which } => index(ast, mut m, of, which)?
+        .Blend { pieces, holes } => blend_values(ast, mut m, pieces, holes, at)?
+        .Function { captures, .. } => closure(ast, mut m, captures, at)?
+        .Let { pattern, value } => { fit(ast, mut m, pattern, value)?; .Nothing }
+        _ => .Nothing
+    }
+}
+
+/// Answers the last statement, which is still to run.
+priv fn run_all_but_last(ast: Ast, mut m: Machine, body: Vec<u64>) -> Option<u64> needs { World } fails { Halt } {
+    if body.len() == 0 { return .None }
+    for i in 0..body.len() - 1 { let _ = eval(ast, mut m, body[i])? }
+    .Some(body[body.len() - 1])
+}
+
+/// Works out the function and its arguments. `entered` says whether the frame in use belongs to
+/// this evaluation. If it does, the caller's own values are finished with, so the new ones take
+/// their place.
+priv fn call(ast: Ast, mut m: Machine, func: u64, args: Vec<u64>, at: u64, mut entered: bool) -> Step needs { World } fails { Halt } {
+    let target = operand(ast, mut m, func)?
+    let mark = m.stack.len()
+    for a in args { let v = operand(ast, mut m, a)?; m.stack.push(v) }
+    let .Function(f) = target else {
+        let v = builtin(ast, mut m, target, Given { mark, at, direct: true })?
+        m.stack.truncate(mark)
+        return .Done(v)
+    }
+    if entered {
+        for i in 0..args.len() { m.stack[m.base + i] = m.stack[mark + i] }
+        m.stack.truncate(m.base + args.len())
+        let _ = m.waiting.try_pop()
+    } else {
+        m.base = mark
+        entered = true
+    }
+    .Go(begin(ast, mut m, f, at, false)?)
+}
+
+/// `eval`, without the ceremony for the commonest nodes.
+@inline
+priv fn operand(ast: Ast, mut m: Machine, at: u64) -> Value needs { World } fails { Halt } {
+    match ast.nodes[at] {
+        .Number(n) => .Number(n)
+        .Name { place, .. } => look(ast, mut m, at, place)?
+        _ => eval(ast, mut m, at)?
+    }
+}
+
+/// Makes function `f` the running one. Its arguments are already on the stack from `m.base` on.
+/// Answers the body to run.
+priv fn begin(ast: Ast, mut m: Machine, f: u32, at: u64, callback: bool) -> u64 fails { Halt } {
+    let node = m.closures[f.to_u64()].node
+    let .Function { params, body, frame, .. } = ast.nodes[node] else { return at }
+    let given = m.stack.len() - m.base
+    if params.len() != given { fail wrong_count(ast, mut m, node, given, at, callback) }
+    for _ in given..frame { m.stack.push(.Nothing) }
+    m.running = f
+    m.waiting.push(Waiting { function: node, at })
+    body
+}
+
+priv fn finish(mut m: Machine, floor: u64, base: u64, running: u32) {
+    m.stack.truncate(floor)
+    m.base = base
+    m.running = running
+    let _ = m.waiting.try_pop()
+}
+
+/// Calls `f` with the arguments on the stack from `mark` on, and takes them off again.
+pub fn apply(ast: Ast, mut m: Machine, f: Value, mark: u64, at: u64) -> Value needs { World } fails { Halt } {
+    let .Function(id) = f else {
+        let v = builtin(ast, mut m, f, Given { mark, at, direct: false })?
+        m.stack.truncate(mark)
+        return v
+    }
+    let base = m.base
+    let running = m.running
+    m.base = mark
+    // Going through a built-in takes more room than a plain call, so it counts as one more level.
+    m.depth += 1
+    let body = begin(ast, mut m, id, at, true)?
+    let v = eval(ast, mut m, body)?
+    finish(mut m, mark, base, running)
+    m.depth -= 1
+    v
+}
+
+@inline
+priv fn look(ast: Ast, mut m: Machine, at: u64, place: Place) -> Value fails { Halt } {
+    match place {
+        .Local(i) => m.stack[m.base + i.to_u64()]
+        .Captured(i) => m.closures[m.running.to_u64()].captured[i.to_u64()]
+        .Itself => .Function(m.running)
+        .Builtin(b) => .Builtin(b)
+        .Global(g) => if m.globals[g.to_u64()] is .Some(v) { v } else { fail too_soon(ast, mut m, at) }
+        .Unknown => { fail too_soon(ast, mut m, at) }
+    }
+}
+
+priv fn store(mut m: Machine, place: Place, v: Value) {
+    match place {
+        .Local(i) => m.stack[m.base + i.to_u64()] = v
+        .Global(g) => m.globals[g.to_u64()] = .Some(v)
+        _ => ()
+    }
+}
+
+/// The value of `at`, which has to be true or false.
+pub fn truth(ast: Ast, mut m: Machine, at: u64, who: str) -> bool needs { World } fails { Halt } {
+    let v = operand(ast, mut m, at)?
+    let .Truth(b) = v else { fail not_this(ast, mut m, at, "$who needs `true` or `false`", v) }
+    b
+}
+
+/// "X needs a Y, but this is Z"
+@inline(never)
+priv fn not_this(ast: Ast, mut m: Machine, at: u64, wanted: str, v: Value) -> Halt {
+    let what = m.describe(v)
+    m.halt(ast, at, "$wanted, but this is $what")
+}
+
+priv fn operate(ast: Ast, mut m: Machine, op: Op, left: u64, right: u64, at: u64) -> Value needs { World } fails { Halt } {
+    if op is .And { return .Truth(truth(ast, mut m, left, "`and`")? && truth(ast, mut m, right, "`and`")?) }
+    if op is .Or { return .Truth(truth(ast, mut m, left, "`or`")? || truth(ast, mut m, right, "`or`")?) }
+    let a = operand(ast, mut m, left)?
+    let b = operand(ast, mut m, right)?
+    if a is .Number(x) && b is .Number(y) { arithmetic(ast, mut m, op, x, y, right, at)? }
+    else { combine(ast, mut m, op, a, b, left, right, at)? }
+}
+
+/// Operators on anything but two numbers.
+@inline(never)
+priv fn combine(ast: Ast, mut m: Machine, op: Op, a: Value, b: Value, left: u64, right: u64, at: u64) -> Value needs { World } fails { Halt } {
+    match op {
+        .Equal => .Truth(m.same(ast, at, a, b)?)
+        .Differ => .Truth(!m.same(ast, at, a, b)?)
+        .Join => {
+            if a is .Text(x) && b is .Text(y) { return m.join_texts(ast, at, x, y)? }
+            if a is .List(x) && b is .List(y) { return m.join_lists(ast, at, x, y)? }
+            fail mismatch(ast, mut m, op, a, b, left, right)
+        }
+        .Less | .LessEqual | .More | .MoreEqual => {
+            let .Text(x) = a else { fail mismatch(ast, mut m, op, a, b, left, right) }
+            let .Text(y) = b else { fail mismatch(ast, mut m, op, a, b, left, right) }
+            m.spend(ast, at, std.num.min(x.len, y.len).to_u64())?
+            let order = m.text(x).cmp(m.text(y))
+            .Truth(match op { .Less => order is .Less, .More => order is .Greater, .LessEqual => !(order is .Greater), _ => !(order is .Less) })
+        }
+        _ => { fail mismatch(ast, mut m, op, a, b, left, right) }
+    }
+}
+
+priv fn arithmetic(ast: Ast, mut m: Machine, op: Op, x: i64, y: i64, right: u64, at: u64) -> Value fails { Halt } {
+    let result: Option<i64> = match op {
+        .Equal => { return .Truth(x == y) }
+        .Differ => { return .Truth(x != y) }
+        .Less => { return .Truth(x < y) }
+        .LessEqual => { return .Truth(x <= y) }
+        .More => { return .Truth(x > y) }
+        .MoreEqual => { return .Truth(x >= y) }
+        .Add => (try x.checked_add(y)).ok()
+        .Subtract => (try x.checked_sub(y)).ok()
+        .Multiply => (try x.checked_mul(y)).ok()
+        .Divide | .Remainder => {
+            if y == 0 { fail m.halt(ast, right, "you can't divide by zero", label: "this is 0") }
+            // The one division that doesn't fit is the smallest number by -1. Its remainder is 0.
+            if y == -1 { if op is .Divide { (try x.checked_neg()).ok() } else { .Some(0) } }
+            else if op is .Divide { .Some(x / y) }
+            else { .Some(x % y) }
+        }
+        _ => { fail m.halt(ast, at, "`++` joins texts or lists, not numbers", hint: "to add numbers, use `+`") }
+    }
+    let .Some(n) = result else { fail overflow(ast, mut m, op, x, y, at) }
+    .Number(n)
+}
+
+@inline(never)
+priv fn overflow(ast: Ast, mut m: Machine, op: Op, x: i64, y: i64, at: u64) -> Halt {
+    let (sign, _) = written(op)
+    m.halt(ast, at, "$x $sign $y doesn't fit in a number", hint: "numbers go from -9223372036854775808 to 9223372036854775807")
+}
+
+@inline(never)
+priv fn mismatch(ast: Ast, mut m: Machine, op: Op, a: Value, b: Value, left: u64, right: u64) -> Halt {
+    let (sign, _) = written(op)
+    let wants = match op {
+        .Join => "two texts or two lists"
+        .Less | .LessEqual | .More | .MoreEqual => "two numbers or two texts"
+        _ => "two numbers"
+    }
+    // Blame the side that can't be right, or the right one when either could be.
+    let fits = a is .Number(_) && !(op is .Join) || a is .Text(_) && wants != "two numbers" || a is .List(_) && op is .Join
+    let texts = a is .Text(_) || b is .Text(_)
+    let hint = if op is .Join && texts { "turn it into text with `str(...)`, or use a hole: \"like {this}\"" }
+        else if op is .Add && texts { "to join texts, use `++` or a hole: \"like {this}\"" }
+        else if op is .Add && (a is .List(_) || b is .List(_)) { "to join lists, use `++`" }
+        else { "" }
+    let what = m.describe(if fits { b } else { a })
+    m.halt(ast, if fits { right } else { left }, "`$sign` needs $wants, but this is $what", hint: hint)
+}
+
+priv fn negate(ast: Ast, mut m: Machine, of: u64, at: u64) -> Value needs { World } fails { Halt } {
+    let v = operand(ast, mut m, of)?
+    let .Number(n) = v else { fail not_this(ast, mut m, of, "`-` needs a number", v) }
+    arithmetic(ast, mut m, .Subtract, 0, n, of, at)?
+}
+
+priv fn index(ast: Ast, mut m: Machine, of: u64, which: u64) -> Value needs { World } fails { Halt } {
+    let whole = operand(ast, mut m, of)?
+    let v = operand(ast, mut m, which)?
+    pick(ast, mut m, whole, v, of, which)?
+}
+
+@inline(never)
+priv fn pick(ast: Ast, mut m: Machine, whole: Value, v: Value, of: u64, which: u64) -> Value needs { World } fails { Halt } {
+    let .Number(n) = v else { fail not_this(ast, mut m, which, "an item is picked by number", v) }
+    let count: u64 = match whole {
+        .List(s) => s.len.to_u64()
+        .Text(s) => { m.spend(ast, of, s.len.to_u64())?; m.text(s).char_count() }
+        _ => { fail not_this(ast, mut m, of, "only lists and texts have items", whole) }
+    }
+    if n < 0 || n.to_u64() >= count { fail no_item(ast, mut m, which, n, count, if whole is .List(_) { "item" } else { "character" }) }
+    match whole {
+        .List(s) => m.item(s, n.to_u64())
+        .Text(s) => .Text(character(m, s, n.to_u64()))
+        _ => .Nothing
+    }
+}
+
+@inline(never)
+pub fn no_item(ast: Ast, mut m: Machine, at: u64, n: i64, count: u64, word: str) -> Halt {
+    m.halt(ast, at, "there is no $word $n", label: if count == 0 { "there are none at all" } else { "there are ${plural(count, word)}, counted from 0" })
+}
+
+/// Character number `n` of a text that has at least that many.
+priv fn character(m: Machine, s: Slice, n: u64) -> Slice {
+    let text: view str = m.text(s)
+    let at: u64 = 0
+    for _ in 0..n { at += std.text.scalar_len(text.byte(at)) }
+    Slice { from: s.from + at.to_u32(), len: std.text.scalar_len(text.byte(at)).to_u32(), ..s }
+}
+
+priv fn list(ast: Ast, mut m: Machine, items: Vec<u64>, at: u64) -> Value needs { World } fails { Halt } {
+    let all: Vec<Value> = Vec.with_capacity(items.len())
+    for i in items {
+        let .Rest { of } = ast.nodes[i] else { all.push(operand(ast, mut m, i)?); continue }
+        let v = operand(ast, mut m, of)?
+        let .List(s) = v else { fail not_this(ast, mut m, of, "`..` pours out a list", v) }
+        m.reserve(ast, at, s.len.to_u64(), 16)?
+        m.spend(ast, at, s.len.to_u64())?
+        for x in m.items(s) { all.push(x) }
+    }
+    m.new_list(ast, at, all)?
+}
+
+priv fn blend_values(ast: Ast, mut m: Machine, pieces: Vec<str>, holes: Vec<u64>, at: u64) -> Value needs { World } fails { Halt } {
+    let out = pieces[0].clone()
+    for i in 0..holes.len() {
+        let v = operand(ast, mut m, holes[i])?
+        m.show(ast, at, v, mut out, false)?
+        out.push(pieces[i + 1])
+    }
+    m.new_text(ast, at, out)?
+}
+
+priv fn closure(ast: Ast, mut m: Machine, captures: Vec<Place>, at: u64) -> Value fails { Halt } {
+    let captured: Vec<Value> = Vec.with_capacity(captures.len())
+    for place in captures { captured.push(look(ast, mut m, at, place)?) }
+    m.new_function(ast, at, captured)?
+}
+
+/// `let pattern = value`
+priv fn fit(ast: Ast, mut m: Machine, pattern: u64, value: u64) needs { World } fails { Halt } {
+    let v = operand(ast, mut m, value)?
+    if !matches(ast, mut m, pattern, v) { fail not_this(ast, mut m, value, "`let` needs something shaped like `${ast.show(pattern)}`", v) }
+}
+
+/// The result of the first case that fits.
+priv fn choose(ast: Ast, mut m: Machine, of: u64, arms: Vec<Arm>) -> u64 needs { World } fails { Halt } {
+    let v = operand(ast, mut m, of)?
+    for arm in arms {
+        if !matches(ast, mut m, arm.pattern, v) { continue }
+        if arm.guard is .Some(g) && !truth(ast, mut m, g, "`if`")? { continue }
+        return arm.body
+    }
+    fail no_case(ast, mut m, of, v)
+}
+
+@inline(never)
+priv fn no_case(ast: Ast, mut m: Machine, of: u64, v: Value) -> Halt {
+    let what = m.describe(v)
+    m.halt(ast, of, "no case fits $what", hint: "add a last case for everything else: `_ => ...`")
+}
+
+/// Whether `v` has the shape of `pattern`. Stores the names in it along the way.
+priv fn matches(ast: Ast, mut m: Machine, pattern: u64, v: Value) -> bool {
+    match ast.nodes[pattern] {
+        .Any => true
+        .Name { place, .. } => { store(mut m, place, v); true }
+        .Text(t) => v is .Text(s) && m.text(s) == t
+        .Number(n) => v is .Number(x) && x == n
+        .Truth(b) => v is .Truth(x) && x == b
+        .Nothing => v is .Nothing
+        .List { items } => {
+            let .List(s) = v else { return false }
+            let len = s.len.to_u64()
+            let split = items.len()
+            for i in 0..items.len() { if ast.nodes[items[i]] is .Rest { .. } { split = i } }
+            if split == items.len() {
+                if len != split { return false }
+            } else if len + 1 < items.len() { return false }
+            // Items before `..` count from the front, those after it from the back.
+            for i in 0..items.len() {
+                if i == split { continue }
+                let at = if i < split { i } else { len + i - items.len() }
+                let x = m.item(s, at)
+                if !matches(ast, mut m, items[i], x) { return false }
+            }
+            if split < items.len() && ast.nodes[items[split]] is .Rest { of } {
+                let rest = Slice { home: s.home, from: s.from + split.to_u32(), len: (len + 1 - items.len()).to_u32() }
+                return matches(ast, mut m, of, .List(rest))
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+// ---- refusals
+
+@inline(never)
+priv fn too_soon(ast: Ast, mut m: Machine, at: u64) -> Halt {
+    m.halt(ast, at, "`${ast.show(at)}` has no value yet", hint: "the `let` that makes it comes later, or it failed")
+}
+
+@inline(never)
+priv fn too_deep(ast: Ast, mut m: Machine, at: u64) -> Halt {
+    let calls = plural(m.waiting.len(), "call")
+    m.halt(ast, at, "this went too deep, with $calls waiting for an answer", hint: "check that it stops, or make the call the last thing the function does: then nothing has to wait")
+}
+
+@inline(never)
+priv fn wrong_count(ast: Ast, mut m: Machine, node: u64, given: u64, at: u64, callback: bool) -> Halt {
+    let .Function { name, params, .. } = ast.nodes[node] else { return Halt {} }
+    let who = if name == "" { "this function" } else { "`$name`" }
+    let list = if params.len() == 0 { "" } else { " (${std.text.join(params, ", ")})" }
+    let giver = if callback && ast.nodes[at] is .Call { func, .. } { "`${ast.show(func)}` gives it" } else { "got" }
+    m.halt(ast, at, "$who takes ${plural(params.len(), "value")}$list, but $giver $given")
+}

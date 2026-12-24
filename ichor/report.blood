@@ -1,0 +1,122 @@
+/// Draws an error: what went wrong, the line it is on, and carets under the exact spot.
+namespace ichor
+
+/// Source lines longer than this are cut to the part around the error.
+const WIDEST: u64 = 96
+
+/// Terminal colours, or nothing at all when the output is not a terminal.
+@derive(Copy)
+pub struct Paint { pub on: bool }
+
+pub const RED: str = "\u{1b}[1;38;5;203m"
+pub const AMBER: str = "\u{1b}[38;5;215m"
+pub const GREEN: str = "\u{1b}[38;5;114m"
+pub const BLUE: str = "\u{1b}[38;5;110m"
+pub const GREY: str = "\u{1b}[38;5;245m"
+pub const BOLD: str = "\u{1b}[1m"
+
+pub fn Paint.with(p: Paint, colour: str, s: str) -> str { if p.on && s != "" { "$colour$s\u{1b}[0m" } else { s.clone() } }
+
+/// Where a byte of the session is, for people.
+priv struct Spot {
+    source: u64
+    line: u64
+    /// The line's text and how far into it the byte is.
+    text: str
+    offset: u64
+}
+
+priv fn Session.spot(s: Session, at: u64) -> Spot {
+    let source = s.sources.len() - 1
+    while source > 0 && s.sources[source].start > at { source -= 1 }
+    let text: view str = s.sources[source].text
+    let end = std.num.min(at - s.sources[source].start, text.len())
+    let from: u64 = 0
+    let line = s.sources[source].line
+    for i in 0..end { if text.byte(i) == '\n' { line += 1; from = i + 1 } }
+    let to = std.text.skip_bytes(text, from) { b => b != '\n' && b != '\r' }
+    Spot { source, line, text: text[from..to].clone(), offset: std.num.min(end - from, to - from) }
+}
+
+/// Like `visible`, with tabs as four spaces, so that columns line up.
+priv fn drawn(s: str) -> str { visible(s.replace("\t", "    ")) }
+
+/// The whole report, ending in a new line.
+pub fn Session.report(s: Session, e: Problem, paint: Paint) -> str {
+    let out = "${paint.with(RED, if e.stopped { "stopped" } else { "error" })}"
+    if !e.stopped { out.push(paint.with(BOLD, ": ${e.message}")) }
+    out.push("\n")
+    if s.sources.len() == 0 { return out }
+
+    let spot = s.spot(e.span.from)
+    let line: view str = spot.text
+    // Carets stay on the first line, however far the span goes.
+    let stop = line.floor_char_boundary(std.num.min(spot.offset + (e.span.to - e.span.from), line.len()))
+    let before = drawn(line[0..spot.offset].clone())
+    let marked = drawn(line[spot.offset..stop].clone())
+    let after = drawn(line[stop..].clone())
+    if before.str_width() + marked.str_width() > WIDEST { before = "…${last_columns(before, WIDEST / 3)}" }
+    if marked.str_width() > WIDEST { marked = "${first_columns(marked, WIDEST)}…"; after = "" }
+    let used = before.str_width() + marked.str_width()
+    if used + after.str_width() > WIDEST + 8 { after = "${first_columns(after, if used < WIDEST { WIDEST - used } else { 0 })}…" }
+
+    let number = "${spot.line}"
+    let margin = std.text.repeat(" ", number.len())
+    let bar = paint.with(BLUE, "│")
+    let carets = std.text.repeat("^", std.num.max(marked.str_width(), 1))
+    out.push(" $margin${paint.with(BLUE, "╭─")} ${paint.with(GREY, "${s.sources[spot.source].name}:${spot.line}:${line[0..spot.offset].char_count() + 1}")}\n")
+    out.push("${paint.with(BLUE, number)} $bar $before$marked$after\n")
+    out.push("$margin $bar ${std.text.repeat(" ", before.str_width())}${paint.with(RED, carets)}")
+    if e.label != "" { out.push(" ${paint.with(RED, e.label)}") }
+    out.push("\n")
+    if e.hint != "" { out.push("$margin ${paint.with(BLUE, "╰─")} ${paint.with(GREEN, e.hint)}\n") }
+    out.push(s.trail(paint, margin))
+    out
+}
+
+/// The calls that led here, nearest first. Recursion shows up as one line with a count.
+priv fn Session.trail(s: Session, paint: Paint, margin: str) -> str {
+    let out = ""
+    let calls: view Vec<Waiting> = s.machine.waiting
+    let left = calls.len()
+    let shown: u64 = 0
+    while left > 0 {
+        if shown == 4 { out.push("$margin    ${paint.with(GREY, "and ${plural(left, "more call")} before that")}\n"); break }
+        let w = calls[left - 1]
+        let run: u64 = 0
+        while left > 0 && calls[left - 1] == w { left -= 1; run += 1 }
+        let .Function { name, .. } = s.ast.nodes[w.function] else { continue }
+        let spot = s.spot(s.ast.spans[w.at].from)
+        let who = if name == "" { "a function without a name" } else { "`$name`" }
+        let times = if run > 1 { ", ${grouped(run)} deep" } else { "" }
+        out.push("$margin    ${paint.with(GREY, "in $who, called from ${s.sources[spot.source].name}:${spot.line}$times")}\n")
+        shown += 1
+    }
+    out
+}
+
+/// As much of the start of `s` as fits in `columns`.
+priv fn first_columns(s: str, columns: u64) -> str {
+    let end: u64 = 0
+    let used: u64 = 0
+    while end < s.len() {
+        let next = s.next_grapheme(end)
+        used += s.str_width_range(end, next)
+        if used > columns { break }
+        end = next
+    }
+    s[0..end].clone()
+}
+
+/// As much of the end of `s` as fits in `columns`.
+priv fn last_columns(s: str, columns: u64) -> str {
+    let from = s.len()
+    let used: u64 = 0
+    while from > 0 {
+        let next = s.prev_grapheme(from)
+        used += s.str_width_range(next, from)
+        if used > columns { break }
+        from = next
+    }
+    s[from..].clone()
+}

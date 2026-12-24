@@ -1,0 +1,370 @@
+/// What a program computes with, and the machine that holds it.
+namespace ichor
+
+/// A window onto shared storage. Taking the tail of a list or one character of a text only moves
+/// the window, so `[first, ..rest]` costs the same for a long list as for a short one.
+@derive(Copy, Eq, Show)
+pub struct Slice {
+    pub home: u32
+    pub from: u32
+    pub len: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum Value {
+    Nothing
+    Number(i64)
+    Truth(bool)
+    Text(Slice)
+    List(Slice)
+    Function(u32)
+    Builtin(u32)
+}
+
+priv struct Items {
+    all: Vec<Value>
+    /// How deep the lists inside go, so showing or comparing one can't run out of stack.
+    nested: u64
+}
+
+priv struct Closure {
+    node: u64
+    captured: Vec<Value>
+}
+
+/// How far a program may go before it is stopped with an ordinary error.
+@derive(Copy)
+pub struct Limits {
+    /// Expressions waiting for each other. The usual 8 MB stack really holds between 3,400 and
+    /// 18,000, depending on the build and on what is waiting: see the README.
+    pub depth: u64 = 1500
+    pub steps: u64 = 200_000_000
+    pub bytes: u64 = 268_435_456
+}
+
+/// The deepest lists may nest.
+const MAX_NESTED: u64 = 200
+
+/// A call that has not finished: the function, and the node that called it.
+@derive(Copy, Eq)
+priv struct Waiting {
+    function: u64
+    at: u64
+}
+
+pub struct Machine {
+    pub limits: Limits
+    pub depth: u64 = 0
+    pub steps: u64 = 0
+    pub bytes: u64 = 0
+    pub globals: Vec<Option<Value>> = []
+    /// The text of every `Text` node, by node number, so a literal is only stored once.
+    pub literals: Vec<Slice> = []
+    texts: Vec<str> = []
+    lists: Vec<Items> = []
+    closures: Vec<Closure> = []
+    /// Local values. The running function's start at `base`.
+    stack: Vec<Value> = []
+    base: u64 = 0
+    running: u32 = 0
+    waiting: Vec<Waiting> = []
+    /// Why the last run stopped, when it was the program's fault and when it was the terminal's.
+    problem: Option<Problem> = .None
+    broken: Option<std.sys.IoError> = .None
+}
+
+/// The program has to stop. Why is kept in the machine: a failure this small keeps the evaluator's
+/// stack frames small too, and those decide how deep a program may recurse.
+@derive(Copy)
+pub struct Halt {}
+
+/// What a running program may ask of the outside world.
+pub service World {
+    fn print(line: str) fails { std.sys.IoError }
+    /// Whether someone pressed Ctrl-C since this was last asked.
+    fn interrupted() -> bool
+}
+
+pub layer World.Plain: World needs { std.sys.Stdio } {
+    fn print(line: str) fails { std.sys.IoError } { std.sys.Stdio.write_out(line)? }
+    fn interrupted() -> bool { false }
+}
+
+/// Gets ready to run new statements: clears away whatever an error left behind, makes room for
+/// `names` top-level names and `slots` local values, and stores the texts of new nodes.
+pub fn Machine.prepare(mut m: Machine, ast: Ast, names: u64, slots: u64) {
+    m.depth = 0
+    m.steps = 0
+    m.base = 0
+    m.waiting.clear()
+    m.stack.clear()
+    for _ in 0..slots { m.stack.push(.Nothing) }
+    for _ in m.globals.len()..names { m.globals.push(.None) }
+    for i in m.literals.len()..ast.nodes.len() {
+        let slice = Slice { home: GONE, from: 0, len: 0 }
+        if ast.nodes[i] is .Text(t) {
+            slice = Slice { home: m.texts.len().to_u32(), from: 0, len: t.len().to_u32() }
+            m.texts.push(t.clone())
+        }
+        m.literals.push(slice)
+    }
+}
+
+/// What to add to a message: a few words beside the carets, and what to try instead.
+pub struct Aside {
+    pub label: str = ""
+    pub hint: str = ""
+}
+
+/// Stops with a problem at node `at`.
+@inline(never)
+pub fn Machine.halt(mut m: Machine, ast: Ast, at: u64, message: str, move aside: Aside = Aside {}) -> Halt {
+    m.problem = .Some(Problem { message: message.clone(), span: ast.spans[at], label: aside.label, hint: aside.hint })
+    Halt {}
+}
+
+// ---- limits
+
+/// Counts `n` steps of work, and looks up now and then to see whether to stop.
+@inline
+pub fn Machine.spend(mut m: Machine, ast: Ast, at: u64, n: u64) needs { World } fails { Halt } {
+    let before = m.steps >> 16
+    m.steps += n
+    if m.steps >> 16 != before { m.look_up(ast, at)? }
+}
+
+@inline(never)
+priv fn Machine.look_up(mut m: Machine, ast: Ast, at: u64) needs { World } fails { Halt } {
+    if World.interrupted() {
+        m.problem = .Some(Problem { message: "", span: ast.spans[at], label: "was running this", stopped: true })
+        fail Halt {}
+    }
+    if m.steps > m.limits.steps {
+        fail m.halt(ast, at, "this ran for ${grouped(m.limits.steps)} steps without finishing, so I stopped it", hint: "check that every loop gets closer to its end")
+    }
+}
+
+/// Reserves memory before it is used.
+pub fn Machine.reserve(mut m: Machine, ast: Ast, at: u64, count: u64, each: u64) fails { Halt } {
+    let left = m.limits.bytes - std.num.min(m.bytes, m.limits.bytes)
+    if count > left / each { fail m.no_room(ast, at) }
+    m.bytes += count * each
+}
+
+@inline(never)
+priv fn Machine.no_room(mut m: Machine, ast: Ast, at: u64) -> Halt {
+    let limit = m.limits.bytes / 1_048_576
+    m.halt(ast, at, "this needs more than the $limit MB of memory a program may use", hint: "work through the values in smaller parts")
+}
+
+/// 1234567 -> "1,234,567"
+pub fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+// ---- texts, lists and functions
+
+pub fn Machine.text(m: Machine, s: Slice) -> view str from { m } {
+    m.texts[s.home.to_u64()][s.from.to_u64()..(s.from + s.len).to_u64()]
+}
+
+pub fn Machine.items(m: Machine, s: Slice) -> [Value] from { m } {
+    m.lists[s.home.to_u64()].all[s.from.to_u64()..(s.from + s.len).to_u64()]
+}
+
+@inline
+pub fn Machine.item(m: Machine, s: Slice, i: u64) -> Value requires i < s.len.to_u64() { m.lists[s.home.to_u64()].all[s.from.to_u64() + i] }
+
+pub fn Machine.new_text(mut m: Machine, ast: Ast, at: u64, move s: str) -> Value fails { Halt } {
+    m.reserve(ast, at, s.len() + 24, 1)?
+    let len = s.len().to_u32()
+    m.texts.push(s)
+    .Text(Slice { home: (m.texts.len() - 1).to_u32(), from: 0, len })
+}
+
+pub fn Machine.new_list(mut m: Machine, ast: Ast, at: u64, move all: Vec<Value>) -> Value fails { Halt } {
+    m.reserve(ast, at, all.len() + 3, 16)?
+    let nested: u64 = 0
+    for v in all { nested = std.num.max(nested, m.nesting(v)) }
+    if nested >= MAX_NESTED {
+        fail m.halt(ast, at, "lists can only nest $MAX_NESTED deep", hint: "keep the items side by side in one list")
+    }
+    let len = all.len().to_u32()
+    m.lists.push(Items { all, nested: nested + 1 })
+    .List(Slice { home: (m.lists.len() - 1).to_u32(), from: 0, len })
+}
+
+priv fn Machine.nesting(m: Machine, v: Value) -> u64 { if v is .List(s) { m.lists[s.home.to_u64()].nested } else { 0 } }
+
+pub fn Machine.new_function(mut m: Machine, ast: Ast, at: u64, move captured: Vec<Value>) -> Value fails { Halt } {
+    m.reserve(ast, at, captured.len() + 3, 16)?
+    m.closures.push(Closure { node: at, captured })
+    .Function((m.closures.len() - 1).to_u32())
+}
+
+/// `left ++ right`. When `left` reaches the end of its storage the new items go straight after it,
+/// so building a list or a text piece by piece stays fast. No other window can see them.
+pub fn Machine.join_lists(mut m: Machine, ast: Ast, at: u64, left: Slice, right: Slice) -> Value fails { Halt } {
+    if left.len == 0 { return .List(right) }
+    if right.len == 0 { return .List(left) }
+    let more: Vec<Value> = []
+    for v in m.items(right) { more.push(v) }
+    let home = left.home.to_u64()
+    let deeper = m.lists[right.home.to_u64()].nested > m.lists[home].nested
+    if !deeper && (left.from + left.len).to_u64() == m.lists[home].all.len() {
+        m.reserve(ast, at, more.len(), 16)?
+        m.lists[home].all.append_copy(more)
+        return .List(Slice { len: left.len + right.len, ..left })
+    }
+    let all: Vec<Value> = []
+    for v in m.items(left) { all.push(v) }
+    all.append_copy(more)
+    m.new_list(ast, at, all)?
+}
+
+pub fn Machine.join_texts(mut m: Machine, ast: Ast, at: u64, left: Slice, right: Slice) -> Value fails { Halt } {
+    let more = m.text(right).to_owned()
+    let home = left.home.to_u64()
+    if (left.from + left.len).to_u64() == m.texts[home].len() {
+        m.reserve(ast, at, more.len(), 1)?
+        m.texts[home].push(more)
+        return .Text(Slice { len: left.len + right.len, ..left })
+    }
+    let all = m.text(left).to_owned()
+    all.push(more)
+    m.new_text(ast, at, all)?
+}
+
+// ---- showing and comparing
+
+/// Adds `v` to `out`: bare text at the top, quoted text inside lists.
+pub fn Machine.show(mut m: Machine, ast: Ast, at: u64, v: Value, mut out: str, quoted: bool) needs { World } fails { Halt } {
+    m.spend(ast, at, 1)?
+    if out.len() > m.limits.bytes { fail m.no_room(ast, at) }
+    match v {
+        .Nothing => out.push("nothing")
+        .Number(n) => out.push_i64(n)
+        .Truth(b) => out.push(if b { "true" } else { "false" })
+        .Text(s) => if quoted { out.push("\""); push_escaped(mut out, m.text(s)); out.push("\"") } else { out.push(m.text(s)) }
+        .Function(f) => out.push(ast.show(m.closures[f.to_u64()].node))
+        .Builtin(b) => out.push(BUILTINS[b.to_u64()].name)
+        .List(s) => {
+            out.push("[")
+            for i in 0..s.len.to_u64() {
+                if i > 0 { out.push(", ") }
+                let item = m.item(s, i)
+                m.show(ast, at, item, mut out, true)?
+            }
+            out.push("]")
+        }
+    }
+}
+
+/// Whether two values are equal. Different kinds of value never are.
+pub fn Machine.same(mut m: Machine, ast: Ast, at: u64, a: Value, b: Value) -> bool needs { World } fails { Halt } {
+    m.spend(ast, at, 1)?
+    if a is .List(x) && b is .List(y) {
+        if x.len != y.len { return false }
+        for i in 0..x.len.to_u64() {
+            let left = m.item(x, i)
+            let right = m.item(y, i)
+            if !m.same(ast, at, left, right)? { return false }
+        }
+        return true
+    }
+    if a is .Text(x) && b is .Text(y) {
+        m.spend(ast, at, std.num.min(x.len, y.len).to_u64())?
+        return m.text(x) == m.text(y)
+    }
+    a == b
+}
+
+/// A value in the words an error message uses. Short, whatever the value.
+pub fn Machine.describe(m: Machine, v: Value) -> str {
+    match v {
+        .Nothing => "`nothing`"
+        .Number(n) => "the number $n"
+        .Truth(b) => "`$b`"
+        .Text(s) => {
+            let shown = ""
+            let whole: view str = m.text(s)
+            let short = whole[0..whole.floor_char_boundary(std.num.min(whole.len(), 20))]
+            push_escaped(mut shown, short)
+            if short.len() < whole.len() { shown.push("…") }
+            "the text \"$shown\""
+        }
+        .List(s) => if s.len == 0 { "an empty list" } else { "a list of ${plural(s.len.to_u64(), "item")}" }
+        .Function(_) => "a function"
+        .Builtin(b) => "the function `${BUILTINS[b.to_u64()].name}`"
+    }
+}
+
+pub fn plural(n: u64, word: str) -> str { if n == 1 { "1 $word" } else { "${grouped(n)} ${word}s" } }
+
+// ---- cleaning up
+
+const GONE: u32 = std.u32.MAX
+
+/// Where everything that is kept goes. `GONE` marks what nobody has reached yet.
+priv struct Moves {
+    texts: Vec<u32>
+    lists: Vec<u32>
+    closures: Vec<u32>
+}
+
+priv fn moved(to: Moves, v: Value) -> Value {
+    match v {
+        .Text(s) => .Text(Slice { home: to.texts[s.home.to_u64()], ..s })
+        .List(s) => .List(Slice { home: to.lists[s.home.to_u64()], ..s })
+        .Function(f) => .Function(to.closures[f.to_u64()])
+        _ => v
+    }
+}
+
+/// Keeps what can still be reached from the top-level names and drops the rest. Only called
+/// between statements, when nothing else can hold a value.
+pub fn Machine.collect(mut m: Machine) {
+    let to = Moves { texts: Vec.filled(m.texts.len(), GONE), lists: Vec.filled(m.lists.len(), GONE), closures: Vec.filled(m.closures.len(), GONE) }
+    let texts: Vec<str> = []
+    let lists: Vec<Items> = []
+    let closures: Vec<Closure> = []
+    let todo: Vec<Value> = []
+    for g in m.globals { if g is .Some(v) { todo.push(v) } }
+    for s in m.literals { if s.home != GONE { todo.push(.Text(s)) } }
+    m.bytes = 0
+    while todo.try_pop() is .Some(v) {
+        match v {
+            .Text(s) => if to.texts[s.home.to_u64()] == GONE {
+                to.texts[s.home.to_u64()] = texts.len().to_u32()
+                texts.push(std.mem.replace(mut m.texts[s.home.to_u64()], ""))
+                m.bytes += texts[texts.len() - 1].len() + 24
+            }
+            .List(s) => if to.lists[s.home.to_u64()] == GONE {
+                to.lists[s.home.to_u64()] = lists.len().to_u32()
+                lists.push(std.mem.replace(mut m.lists[s.home.to_u64()], Items { all: [], nested: 0 }))
+                todo.append_copy(lists[lists.len() - 1].all)
+                m.bytes += (lists[lists.len() - 1].all.len() + 3) * 16
+            }
+            .Function(f) => if to.closures[f.to_u64()] == GONE {
+                to.closures[f.to_u64()] = closures.len().to_u32()
+                closures.push(std.mem.replace(mut m.closures[f.to_u64()], Closure { node: 0, captured: [] }))
+                todo.append_copy(closures[closures.len() - 1].captured)
+                m.bytes += (closures[closures.len() - 1].captured.len() + 3) * 16
+            }
+            _ => ()
+        }
+    }
+    for l in mut lists { for v in mut l.all { v = moved(to, v) } }
+    for c in mut closures { for v in mut c.captured { v = moved(to, v) } }
+    for g in mut m.globals { if g is .Some(v) { g = .Some(moved(to, v)) } }
+    for s in mut m.literals { if s.home != GONE { s.home = to.texts[s.home.to_u64()] } }
+    m.texts = texts
+    m.lists = lists
+    m.closures = closures
+}

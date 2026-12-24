@@ -1,0 +1,144 @@
+/// Turns a tree back into source, on one line, with only the parentheses it needs.
+namespace ichor
+
+/// `s` the way it is written between quotes, so reading it back gives `s` again.
+pub fn push_escaped(mut out: str, s: str) {
+    for c in s.chars() {
+        match c {
+            '\n' => out.push("\\n")
+            '\t' => out.push("\\t")
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            '{' => out.push("\\{")
+            _ => if c < 32 || c >= 127 && c < 160 { out.push("\\u{${std.text.fmt_hex_u64(c.to_u64(), 1)}}") } else { out.push_scalar(c) }
+        }
+    }
+}
+
+/// `s` with nothing in it that could upset a terminal, one column per control character.
+pub fn visible(s: str) -> str {
+    let out = ""
+    for c in s.chars() { if c < 32 || c >= 127 && c < 160 { out.push("·") } else { out.push_scalar(c) } }
+    out
+}
+
+/// How tightly the printed form of a node holds together, on the scale of `OPS`.
+priv fn strength(node: Node) -> u64 {
+    match node {
+        .Function { .. } => LOOSE
+        .Binary { op, .. } => { let (_, level) = written(op); level }
+        .Not { .. } => NOT
+        .Call { piped: true, .. } => PIPE
+        .Negate { .. } => NEGATE
+        .Number(n) => if n < 0 { NEGATE } else { TIGHT }
+        _ => TIGHT
+    }
+}
+
+/// How an operator is written, and how tightly it binds.
+pub fn written(op: Op) -> (str, u64) {
+    for o in OPS { if o.0 == op { return (o.1.clone(), o.2) } }
+    ("?", TIGHT)
+}
+
+/// The source of one node.
+pub fn Ast.show(ast: Ast, at: u64) -> str {
+    let out = ""
+    put(ast, at, mut out, LOOSE)
+    out
+}
+
+priv fn put(ast: Ast, at: u64, mut out: str, least: u64) {
+    let node: view Node = ast.nodes[at]
+    let wrap = strength(node) < least
+    if wrap { out.push("(") }
+    match node {
+        .Nothing => out.push("nothing")
+        .Number(n) => out.push_i64(n)
+        .Truth(b) => out.push(if b { "true" } else { "false" })
+        .Text(s) => { out.push("\""); push_escaped(mut out, s); out.push("\"") }
+        .Blend { pieces, holes } => {
+            out.push("\"")
+            for i in 0..pieces.len() {
+                push_escaped(mut out, pieces[i])
+                if i < holes.len() { out.push("{"); put(ast, holes[i], mut out, LOOSE); out.push("}") }
+            }
+            out.push("\"")
+        }
+        .Name { name, .. } => out.push(name)
+        .Any => out.push("_")
+        .Rest { of } => { out.push(".."); if !(ast.nodes[of] is .Any) { put(ast, of, mut out, LOOSE) } }
+        .List { items } => { out.push("["); put_all(ast, items, mut out, ", "); out.push("]") }
+        .Block { body } => {
+            if body.len() == 0 { out.push("{}") } else { out.push("{ "); put_all(ast, body, mut out, "; "); out.push(" }") }
+        }
+        .Not { of } => { out.push("not "); put(ast, of, mut out, NOT) }
+        .Negate { of } => {
+            out.push("-")
+            // `-(5)` is a negation, `-5` is a number.
+            put(ast, of, mut out, if ast.nodes[of] is .Number(_) { TIGHT + 1 } else { NEGATE })
+        }
+        .Binary { op, left, right } => {
+            let (sign, level) = written(op)
+            put(ast, left, mut out, if level == COMPARE { level + 1 } else { level })
+            out.push(" $sign ")
+            put(ast, right, mut out, level + 1)
+        }
+        .Call { func, args, piped } => {
+            let first: u64 = if piped { 1 } else { 0 }
+            if piped { put(ast, args[0], mut out, PIPE); out.push(" |> ") }
+            put(ast, func, mut out, TIGHT)
+            // Without its own brackets, a call on the right of a pipe would swallow the piped value.
+            if !piped || args.len() > 1 || ast.nodes[func] is .Call { piped: false, .. } {
+                out.push("(")
+                for i in first..args.len() { if i > first { out.push(", ") }; put(ast, args[i], mut out, LOOSE) }
+                out.push(")")
+            }
+        }
+        .Index { of, at: which } => { put(ast, of, mut out, TIGHT); out.push("["); put(ast, which, mut out, LOOSE); out.push("]") }
+        .If { cond, yes, no } => {
+            out.push("if ")
+            put(ast, cond, mut out, LOOSE)
+            out.push(" ")
+            put(ast, yes, mut out, LOOSE)
+            if no is .Some(other) { out.push(" else "); put(ast, other, mut out, LOOSE) }
+        }
+        .Match { of, arms } => {
+            out.push("match ")
+            put(ast, of, mut out, LOOSE)
+            out.push(" { ")
+            for i in 0..arms.len() {
+                if i > 0 { out.push(", ") }
+                put(ast, arms[i].pattern, mut out, LOOSE)
+                if arms[i].guard is .Some(g) { out.push(" if "); put(ast, g, mut out, 1) }
+                out.push(" => ")
+                put(ast, arms[i].body, mut out, LOOSE)
+            }
+            out.push(" }")
+        }
+        .Let { pattern, value } => {
+            out.push("let ")
+            put(ast, pattern, mut out, LOOSE)
+            if ast.nodes[pattern] is .Name { .. } && ast.nodes[value] is .Function { params, body, .. } {
+                out.push("(${std.text.join(params, ", ")}) = ")
+                put(ast, body, mut out, LOOSE)
+            } else {
+                out.push(" = ")
+                put(ast, value, mut out, LOOSE)
+            }
+        }
+        .Function { params, body, .. } => {
+            let names = std.text.join(params, ", ")
+            out.push(if params.len() == 1 { "$names -> " } else { "($names) -> " })
+            put(ast, body, mut out, LOOSE)
+        }
+    }
+    if wrap { out.push(")") }
+}
+
+priv fn put_all(ast: Ast, all: Vec<u64>, mut out: str, between: str) {
+    for i in 0..all.len() {
+        if i > 0 { out.push(between) }
+        put(ast, all[i], mut out, LOOSE)
+    }
+}

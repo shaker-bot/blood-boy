@@ -1,0 +1,339 @@
+/// Tests for reading and printing source: exact error spots, round trips and random input.
+namespace ichor
+
+/// Every detail of a tree except where it stands in the source, with nothing left to precedence.
+/// Kept separate from the printer, so the two can check each other.
+priv fn dump(ast: Ast, at: u64) -> str {
+    let inner: Vec<str> = []
+    for c in ast.nodes[at].children() { inner.push(dump(ast, c)) }
+    let head = match ast.nodes[at] {
+        .Nothing => "nothing"
+        .Number(n) => "number $n"
+        .Truth(b) => "truth $b"
+        .Text(t) => "text $t"
+        .Blend { pieces, .. } => "blend ${std.text.join(pieces, "|")}"
+        .Name { name, .. } => "name $name"
+        .List { .. } => "list"
+        .Rest { .. } => "rest"
+        .Any => "any"
+        .Not { .. } => "not"
+        .Negate { .. } => "negate"
+        .Binary { op, .. } => "$op"
+        .Call { piped, .. } => "call $piped"
+        .Index { .. } => "index"
+        .If { .. } => "if"
+        .Match { arms, .. } => {
+            let guards = ""
+            for a in arms { guards.push(if a.guard is .Some(_) { "g" } else { "-" }) }
+            "match $guards"
+        }
+        .Block { .. } => "block"
+        .Let { .. } => "let"
+        .Function { name, params, .. } => "function $name ${std.text.join(params, "|")}"
+    }
+    "($head: ${std.text.join(inner, " ")})"
+}
+
+priv fn dump_all(ast: Ast, all: Vec<u64>) -> str {
+    let out = ""
+    for s in all { out.push(dump(ast, s)) }
+    out
+}
+
+/// What the parser says about `text`: "" when it is fine, otherwise the message, a colon and the
+/// exact piece of source it points at.
+priv fn complaint(text: str) -> str {
+    let ast = Ast {}
+    try { let _ = parse(mut ast, text, 0)?; "" } catch { e => "${e.message}: ${text[e.span.from..e.span.to]}" }
+}
+
+/// Notes a case that came out differently, for `assert wrong == ""` at the end of a table.
+pub fn compare(mut wrong: str, what: str, got: str, want: str) {
+    if got != want { wrong.push("for:  $what\ngot:  $got\nwant: $want\n\n") }
+}
+
+test "operators bind the way the page says" {
+    let cases: Vec<(str, str)> = [
+        ("1 + 2 * 3", "1 + (2 * 3)"), ("1 - 2 - 3", "(1 - 2) - 3"), ("-2 * 3", "(-2) * 3"), ("-x[0]", "-(x[0])"),
+        ("a or b and not c == d", "a or (b and (not (c == d)))"), ("a + 1 |> f", "(a + 1) |> f"),
+        ("a |> f == b |> g", "(a |> f) == (b |> g)"), ("x -> x + 1", "x -> (x + 1)"), ("x -> y -> x", "x -> (y -> x)"),
+        ("f(1)(2)[3]", "((f(1))(2))[3]"), ("a |> f(b)", "f(a, b)"), ("a |> (f(b))", "f(b)(a)"), ("5--1", "5 - (-1)"), ("not not a", "not (not a)"),
+    ]
+    let wrong = ""
+    for c in cases {
+        let one = Ast {}
+        let two = Ast {}
+        let left = parse(mut one, c.0, 0)?
+        let right = parse(mut two, c.1, 0)?
+        // `a |> f(b)` remembers that it was a pipe, which is the only difference allowed here.
+        let got = dump_all(one, left)
+        let want = dump_all(two, right)
+        compare(mut wrong, c.0, got.replace("call true", "call false"), want.replace("call true", "call false"))
+    }
+    assert wrong == ""
+}
+
+test "a new line ends a statement unless the next one starts with an operator" {
+    let cases: Vec<(str, u64)> = [
+        ("f\n(1)", 2), ("a\n[1]", 2), ("5\n-1", 2), ("5\n  |> f\n  |> g", 1), ("1 +\n2", 1), ("(5\n-1)", 1),
+        ("a; b;; c", 3), ("# only a comment", 0), ("", 0),
+    ]
+    let wrong = ""
+    for c in cases {
+        let ast = Ast {}
+        compare(mut wrong, c.0, "${parse(mut ast, c.0, 0)?.len()}", "${c.1}")
+    }
+    assert wrong == ""
+}
+
+test "syntax errors point at the exact spot" {
+    let cases: Vec<(str, str)> = [
+        ("let x = (1, 2)", "ichor has no tuples: ,"),
+        ("x = 5", "`=` only follows `let`: ="),
+        ("let let = 5", "expected a name after `let`, but found `let`: let"),
+        ("1 < 2 < 3", "comparisons don't chain: <"),
+        ("5 |> str ++ \"a\"", "`++` can't follow a pipe: ++"),
+        ("while x { }", "ichor has no `while`: while"),
+        ("a && b", "`&&` means nothing in ichor: &&"),
+        ("f(1 2)", "expected `,` or `)`, but found `2`: 2"),
+        ("3.14", "ichor only has whole numbers: 3.14"),
+        ("12abc", "a name can't start with a digit: 12abc"),
+        ("9223372036854775808", "this number is too big: 9223372036854775808"),
+        ("print(\"hello)", "this text never ends: \"hello)"),
+        ("\"\\q\"", "I don't know this escape: \\q"),
+        ("\"a {} b\"", "this hole is empty: } b\""),
+        ("[1, 2", "nothing closes this bracket: ["),
+        ("let f(x) = {\n  x\n", "nothing closes this bracket: {"),
+        ("let g(x, x) = x", "`x` is used twice here: x"),
+        ("match x { y -> 1 }", "`->` makes a function: ->"),
+        ("match x { }", "this `match` has no cases: {"),
+        ("match x { [..a, ..b] => 1 }", "a list pattern can only have one `..`: .."),
+        ("if x = 1 { 2 }", "`=` doesn't compare: ="),
+        ("1 + x -> x", "a function in the middle of an expression needs parentheses: ->"),
+        ("5 + not true", "`not` needs parentheses here: not"),
+        // The line that stopped short is to blame, not the one after it.
+        ("let total = 5 +", "expected a value, but the program ends here: "),
+        ("let total = \nlet x = 3", "expected a value, but the line ends here: "),
+    ]
+    let wrong = ""
+    for c in cases { compare(mut wrong, c.0, complaint(c.0), c.1) }
+    assert wrong == ""
+}
+
+test "the smallest number can be written, and the biggest can't be passed" {
+    assert complaint("-9223372036854775808") == ""
+    assert complaint("9223372036854775807") == ""
+    assert complaint("--9223372036854775808") == ""
+    assert complaint("-(9223372036854775808)") == "this number is too big: 9223372036854775808"
+    assert complaint("99999999999999999999999999") == "this number is too big: 99999999999999999999999999"
+}
+
+test "deep nesting is refused before it can run out of stack" {
+    for pair in [("(", ")"), ("[", "]"), ("-", ""), ("not ", ""), ("{", "}"), ("x -> ", ""), ("f(", ")"), ("\"{", "}\""), ("1 + (", ")"), ("if a { 1 } else ", "{}"), ("match a { b => ", "}"), ("match a { [", "] => 1 }")] {
+        let (open, shut) = pair
+        for n in [100_000u64, 201] {
+            let opens = open.repeat(n)
+            let text = "${opens}1${shut.repeat(n)}"
+            assert complaint(text) != ""
+        }
+    }
+    // A long chain makes a tall tree without any brackets.
+    let chain = " + 1".repeat(100_000)
+    assert complaint("1$chain").starts_with("this is nested more than 200 levels deep")
+    // Long is fine, as long as it isn't deep.
+    let items = "1, ".repeat(100_000)
+    assert complaint("[$items]") == ""
+}
+
+// ---- random programs
+
+/// Pieces of ichor, and things that are almost ichor.
+const SCRAPS: [str; 58] = [
+    "let", "if", "else", "match", "and", "or", "not", "true", "false", "nothing", "x", "y", "f", "_", "map", "sum", "range", "print",
+    "(", ")", "[", "]", "{", "}", ",", ";", "\n", "=", "==", "!=", "<", "<=", "+", "-", "*", "/", "%", "++", "|>", "->", "=>", "..",
+    "0", "1", "7", "-1", "9223372036854775807", "9223372036854775808", "\"\"", "\"a\"", "\"{", "}\"", "\"é\\n\"", "#", "while", "&&", "\\", "\"",
+]
+
+priv fn soup(mut t: std.Tape) -> str {
+    let out = ""
+    for _ in 0..t.pick(40) {
+        out.push(SCRAPS[t.pick(58)])
+        if t.pick(4) > 0 { out.push(" ") }
+    }
+    out
+}
+
+/// Parses `text`. When that works, prints it, parses that, and compares the two trees.
+/// Errors have to point inside the source.
+priv fn survives(text: str) -> bool {
+    let ast = Ast {}
+    let found = try { parse(mut ast, text, 0)? } catch {
+        e => { return e.span.from <= e.span.to && e.span.to <= text.len() && text.is_char_boundary(e.span.from) && text.is_char_boundary(e.span.to) }
+    }
+    let printed = ""
+    for s in found { printed.push("${ast.show(s)}\n") }
+    let again = Ast {}
+    let back = try { parse(mut again, printed, 0)? } catch { Problem { .. } => { return false } }
+    dump_all(ast, found) == dump_all(again, back)
+}
+
+test "random bytes never trap the parser" {
+    verify.property(seed: 1, trials: 3000) { mut t => survives(std.text.from_utf8_lossy(t.bytes(60))) }
+    verify.property(seed: 2, trials: 3000) { mut t => survives(t.utf8(60)) }
+}
+
+test "random words never trap the parser" {
+    verify.property(seed: 3, trials: 6000) { mut t => survives(soup(mut t)) }
+}
+
+
+priv fn grown(mut ast: Ast, move node: Node) -> u64 {
+    ast.nodes.push(node)
+    ast.spans.push(Span { from: 0, to: 0 })
+    ast.heights.push(1)
+    ast.nodes.len() - 1
+}
+
+const LETTERS: [str; 6] = ["a", "b", "done?", "long_name", "if_not", "x2"]
+
+/// Text with plenty of characters that need care when written between quotes.
+priv fn words(mut t: std.Tape) -> str {
+    let out = ""
+    for _ in 0..t.pick(5) {
+        if t.pick(3) == 0 { out.push(t.utf8(3)) } else { out.push_scalar(match t.pick(7) { 0 => '\\', 1 => '"', 2 => '{', 3 => '}', 4 => '\n', 5 => '\t', _ => 'n' }) }
+    }
+    out
+}
+
+priv fn leaf(mut ast: Ast, mut t: std.Tape) -> u64 {
+    let node: Node = match t.pick(6) {
+        0 => .Nothing
+        1 => .Number(if t.pick(8) == 0 { std.i64.MIN } else { t.int_span(std.i64.MIN, std.i64.MAX) })
+        2 => .Number(t.int_span(-3, 3))
+        3 => .Truth(t.bool())
+        4 => .Text(words(mut t))
+        _ => .Name { name: LETTERS[t.pick(6)].clone(), place: .Unknown }
+    }
+    grown(mut ast, node)
+}
+
+priv fn many(mut ast: Ast, mut t: std.Tape, most: u64, deep: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..t.pick(most + 1) { out.push(grow(mut ast, mut t, deep)) }
+    out
+}
+
+priv fn grow_block(mut ast: Ast, mut t: std.Tape, deep: u64) -> u64 {
+    let body: Vec<u64> = []
+    for _ in 0..t.pick(4) {
+        if t.pick(3) > 0 { body.push(grow(mut ast, mut t, deep)); continue }
+        let made: Vec<str> = []
+        let value = grow(mut ast, mut t, deep)
+        let pattern = if t.bool() { grow_pattern(mut ast, mut t, 0, mut made) } else { grown(mut ast, .Name { name: "a", place: .Unknown }) }
+        if ast.nodes[pattern] is .Name { name, .. } {
+            // `let` gives a function its name.
+            let own = name.clone()
+            if ast.nodes[value] is .Function { params, body, .. } { ast.nodes[value] = Node.Function { name: own, params: params.clone(), body, frame: 0, captures: [] } }
+        } else if !(ast.nodes[pattern] is .List { .. }) { continue }
+        body.push(grown(mut ast, .Let { pattern, value }))
+    }
+    grown(mut ast, .Block { body })
+}
+
+priv fn grow_pattern(mut ast: Ast, mut t: std.Tape, deep: u64, mut made: Vec<str>) -> u64 {
+    let kind = t.pick(4)
+    if kind == 0 { return grown(mut ast, .Any) }
+    if kind == 1 {
+        let name = LETTERS[t.pick(6)].clone()
+        if made.contains(name) { return grown(mut ast, .Any) }
+        made.push(name.clone())
+        return grown(mut ast, .Name { name, place: .Unknown })
+    }
+    if kind == 2 {
+        let at = leaf(mut ast, mut t)
+        return if ast.nodes[at] is .Name { .. } { grown(mut ast, .Any) } else { at }
+    }
+    let items: Vec<u64> = []
+    let rest = t.pick(5)
+    for i in 0..t.pick(4) {
+        let inner = if deep > 0 && i != rest { grow_pattern(mut ast, mut t, deep - 1, mut made) } else { grown(mut ast, .Any) }
+        items.push(if i == rest { grown(mut ast, .Rest { of: inner }) } else { inner })
+    }
+    grown(mut ast, .List { items })
+}
+
+priv fn grow_function(mut ast: Ast, mut t: std.Tape, deep: u64) -> u64 {
+    let params: Vec<str> = []
+    for i in 0..t.pick(4) { params.push(if t.bool() { "_" } else { LETTERS[i].clone() }) }
+    let body = grow(mut ast, mut t, deep)
+    grown(mut ast, .Function { name: "", params, body, frame: 0, captures: [] })
+}
+
+priv fn grow_if(mut ast: Ast, mut t: std.Tape, deep: u64) -> u64 {
+    let cond = grow(mut ast, mut t, deep)
+    let yes = grow_block(mut ast, mut t, deep)
+    let no: Option<u64> = match t.pick(if deep > 0 { 3 } else { 2 }) {
+        0 => .None
+        1 => .Some(grow_block(mut ast, mut t, deep))
+        _ => .Some(grow_if(mut ast, mut t, deep - 1))
+    }
+    grown(mut ast, .If { cond, yes, no })
+}
+
+priv fn grow(mut ast: Ast, mut t: std.Tape, deep: u64) -> u64 {
+    if deep == 0 { return leaf(mut ast, mut t) }
+    let d = deep - 1
+    match t.pick(14) {
+        0 | 1 => leaf(mut ast, mut t)
+        2 => { let of = grow(mut ast, mut t, d); grown(mut ast, .Not { of }) }
+        3 => { let of = grow(mut ast, mut t, d); grown(mut ast, .Negate { of }) }
+        4 | 5 | 6 => {
+            let left = grow(mut ast, mut t, d)
+            let right = grow(mut ast, mut t, d)
+            grown(mut ast, .Binary { op: OPS[t.pick(14)].0, left, right })
+        }
+        7 => {
+            let func = grow(mut ast, mut t, d)
+            let args = many(mut ast, mut t, 3, d)
+            grown(mut ast, .Call { func, piped: args.len() > 0 && t.bool(), args })
+        }
+        8 => { let of = grow(mut ast, mut t, d); let at = grow(mut ast, mut t, d); grown(mut ast, .Index { of, at }) }
+        9 => grow_function(mut ast, mut t, d)
+        10 => {
+            let items: Vec<u64> = []
+            for i in many(mut ast, mut t, 3, d) { items.push(if t.pick(4) == 0 { grown(mut ast, .Rest { of: i }) } else { i }) }
+            grown(mut ast, .List { items })
+        }
+        11 => {
+            let holes = many(mut ast, mut t, 2, d)
+            if holes.len() == 0 { return leaf(mut ast, mut t) }
+            let pieces: Vec<str> = []
+            for _ in 0..holes.len() + 1 { pieces.push(words(mut t)) }
+            grown(mut ast, .Blend { pieces, holes })
+        }
+        12 => if t.bool() { grow_if(mut ast, mut t, d) } else { grow_block(mut ast, mut t, d) }
+        _ => {
+            let of = grow(mut ast, mut t, d)
+            let arms: Vec<Arm> = []
+            for _ in 0..t.pick(3) + 1 {
+                let made: Vec<str> = []
+                let pattern = grow_pattern(mut ast, mut t, 2, mut made)
+                let guard: Option<u64> = if t.pick(3) == 0 { .Some(grow(mut ast, mut t, d)) } else { .None }
+                arms.push(Arm { pattern, guard, body: grow(mut ast, mut t, d) })
+            }
+            grown(mut ast, .Match { of, arms })
+        }
+    }
+}
+
+test "printing any tree and parsing it gives the same tree" {
+    verify.property(seed: 4, trials: 4000) { mut t =>
+        let ast = Ast {}
+        let top = grow(mut ast, mut t, 5)
+        let printed = ast.show(top)
+        let again = Ast {}
+        t.show("printed", printed)
+        let back = try { parse(mut again, printed, 0)? } catch { e => { t.show("refused", e.message); return false } }
+        dump_all(again, back) == dump(ast, top)
+    }
+}

@@ -1,5 +1,7 @@
+/// A small language with a REPL and error messages that try to help.
 Package {
     name: "ichor"
     version: "0.1.0"
     entry: "ichor.main"
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

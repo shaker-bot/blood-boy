@@ -1,0 +1,17 @@
+# Quicksort is its own explanation: smaller things, the pivot, bigger things.
+
+let sorted(list) = match list {
+  [] => []
+  [pivot, ..rest] => [
+    ..sorted(filter(rest, x -> x < pivot)),
+    pivot,
+    ..sorted(filter(rest, x -> x >= pivot)),
+  ]
+}
+
+print(sorted([31, 41, 59, 26, 53, 58, 97, 93, 23, 84, 62, 64]))
+print("the quick brown fox jumps over the lazy dog" |> split(" ") |> sorted |> join(" "))
+
+# A made-up shuffle, to check it against the built-in.
+let shuffled = range(500) |> map(n -> n * 7919 % 1009)
+print(sorted(shuffled) == sort(shuffled))

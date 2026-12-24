@@ -1,0 +1,78 @@
+/// A conversation with ichor: everything read so far, and the machine that ran it.
+namespace ichor
+
+/// Some source text, and where it starts in the session's count of bytes.
+priv struct Source {
+    name: str
+    text: str
+    start: u64
+    /// The number of its first line.
+    line: u64
+}
+
+pub struct Session {
+    pub ast: Ast = Ast {}
+    pub machine: Machine
+    /// Top-level names. Their values are in the machine, in the same order.
+    pub names: Vec<str> = []
+    pub sources: Vec<Source> = []
+}
+
+/// Garbage worth cleaning up between statements.
+const TIDY_BYTES: u64 = 4_194_304
+
+pub fn Session.new(limits: Limits) -> Session { Session { machine: Machine { limits } } }
+
+/// Runs `text`, printing as it goes, and answers the value of its last statement.
+/// `line` is the number of its first line in whatever `name` is. Values from earlier runs are
+/// only good until this one starts, except those with a name.
+pub fn Session.run(mut s: Session, name: str, line: u64, text: str) -> Value needs { World } fails { Problem, std.sys.IoError } {
+    let start = if s.sources.get_view(std.num.max(s.sources.len(), 1) - 1) is .Some(last) { last.start + last.text.len() + 1 } else { 0 }
+    s.sources.push(Source { name: name.clone(), text: text.clone(), start, line })
+    s.machine.waiting.clear()
+    let names = s.names.len()
+    let slots: u64 = 0
+    let statements = try {
+        let found = parse(mut s.ast, text, start)?
+        slots = bind(mut s.ast, mut s.names, found)?
+        found
+    } catch {
+        p => {
+            // Nothing ran, so the names it was going to make don't exist.
+            s.names.truncate(names)
+            fail p
+        }
+    }
+    s.machine.prepare(s.ast, s.names.len(), slots)
+    let last: Value = .Nothing
+    for at in statements {
+        // Tidying up moves values, so it has to come before a statement: the last value goes back
+        // to the caller, who may look at it until the next run.
+        if s.machine.bytes > TIDY_BYTES { s.machine.collect() }
+        let step = try eval(s.ast, mut s.machine, at)
+        let .Ok(v) = step else { s.machine.explain()?; break }
+        last = v
+    }
+    last
+}
+
+/// Gives `name` a value from outside the program.
+pub fn Session.define(mut s: Session, name: str, v: Value) {
+    if !s.names.contains(name) { s.names.push(name.clone()) }
+    s.machine.prepare(s.ast, s.names.len(), 0)
+    for i in 0..s.names.len() { if s.names[i] == name { s.machine.globals[i] = .Some(v) } }
+}
+
+/// `v` as it would be typed.
+pub fn Session.show(mut s: Session, v: Value) -> str needs { World } fails { Problem, std.sys.IoError } {
+    let out = ""
+    s.machine.steps = 0
+    if (try s.machine.show(s.ast, 0, v, mut out, true)).is_err() { s.machine.explain()? }
+    out
+}
+
+/// Fails with whatever stopped the machine.
+priv fn Machine.explain(mut m: Machine) fails { Problem, std.sys.IoError } {
+    if std.mem.replace(mut m.broken, .None) is .Some(e) { fail e }
+    if std.mem.replace(mut m.problem, .None) is .Some(p) { fail p }
+}
