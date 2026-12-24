@@ -1,0 +1,222 @@
+/// Composes a song from a number. Chords, rhythms and drum patterns come from short lists that
+/// work together; the melodies are made up. The result is ordinary song text.
+namespace pulse
+
+/// A way of playing: what the band sounds like at one time of day.
+priv struct Mood {
+    slowest: u64
+    tempo_range: u64
+    space: str
+    scales: [str; 2]
+    lead: str
+    second: str
+    pad: str
+    kicks: [str; 2]
+    snare: str
+    hats: [str; 2]
+    basses: [str; 2]
+    arps: [str; 2]
+    /// Fast moods have room to come back to the verse.
+    returns: bool
+}
+
+const MOODS: [Mood; 3] = [
+    Mood {
+        slowest: 72, tempo_range: 20, space: "hall", scales: ["major", "minor"]
+        lead: "keys", second: "voice", pad: "pad"
+        kicks: ["x.........x.....", "x.......x......."], snare: "........o......."
+        hats: ["..x...x...x...x.", "....x.......x..."]
+        basses: ["1~~~~~~~5~~~~~~~", "1~~~~~1~5~~~~~~~"], arps: ["1.3.5.8.5.3.5.3.", "1...5...8...5..."]
+        returns: false
+    },
+    Mood {
+        slowest: 112, tempo_range: 22, space: "room", scales: ["major", "dorian"]
+        lead: "string+", second: "chip", pad: "strum"
+        kicks: ["x...x...x...x...", "x.....x.x..x...."], snare: "....x.......x..."
+        hats: ["x.x.x.x.x.x.x.x.", "..x...x...x...x."]
+        basses: ["1.1.1.5.1.1.1.5.", "1~.1..5~1~.1..5~"], arps: ["1358531513585315", "1.3.5.3.8.5.3.5."]
+        returns: true
+    },
+    Mood {
+        slowest: 94, tempo_range: 18, space: "hall", scales: ["minor", "harmonic"]
+        lead: "string+", second: "chip", pad: "choir"
+        kicks: ["x.x.....x.x.....", "x.....x...x....."], snare: "....x.......x..o"
+        hats: ["x.x.x.x.x.x.x.xx", "x..x..x.x..x..x."]
+        basses: ["1.1.1.1.1.1.5.1.", "1~~.1~~.1~~.5~1~"], arps: ["1358531358a85353", "1.5.8.5.a.8.5.3."]
+        returns: true
+    },
+]
+
+const NOTES: [str; 8] = ["C", "D", "Eb", "E", "F", "G", "A", "Bb"]
+const FIRST: [str; 12] = ["Paper", "Velvet", "Quiet", "Copper", "Winter", "Glass", "Slow", "Amber", "Hidden", "Northern", "Little", "Salt"]
+const LAST: [str; 12] = ["Harbour", "Lanterns", "Orbit", "Garden", "Signals", "Rivers", "Machines", "Sparrow", "Avenue", "Satellites", "Tides", "Embers"]
+
+/// Four-bar progressions. The first two suit a verse, the last two a chorus.
+const MAJOR: [str; 4] = ["I V vi IV", "I iii IV V", "IV V iii vi", "vi IV I V"]
+const MINOR: [str; 4] = ["i VI III VII", "i iv VI V7", "VI VII i III", "i VII VI V7"]
+const DORIAN: [str; 4] = ["i IV i VII", "i III IV i", "III IV i i", "i VII IV i"]
+
+/// One bar of melody each: `n` starts a note.
+const RHYTHMS: [str; 7] = [
+    "n~~~~~n~n~~~n~~~", "n~~~n~~~n~~~~~~~", "n~~.n~n~n~~~n~~~", "n~~~n~n~n~~~~~~~"
+    "n~~~~~~~n~~~n~~~", "n~~n~~n~n~~~~~~~", "n~n~n~~~n~~~n~n~"
+]
+const ENDINGS: [str; 3] = ["n~~~~~n~n~~~~~~~", "n~~~~~~~~~~~....", "n~~~n~~~~~~~...."]
+
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+/// A whole number below `n`.
+priv fn roll(mut d: Dice, n: u64) -> u64 {
+    std.num.min((audio.rng_u01(mut d.state) * n.to_f32()).to_u64(), n - 1)
+}
+
+priv fn in_chord(key: audio.Key, chord: Chord, deg: u64) -> bool {
+    let above = (key.root_pc.to_u64() + offset(key, deg) + 12 - root_pc(key, chord)) % 12
+    above == 0 || above == chord.third || above == chord.fifth
+}
+
+/// The chord note nearest to `aim`, within `low` to `high`.
+priv fn nearest(key: audio.Key, chord: Chord, aim: u64, low: u64, high: u64) -> u64 {
+    let best = low
+    let far = std.u64.MAX
+    for deg in low..=high {
+        if in_chord(key, chord, deg) && distance(deg, aim) < far {
+            far = distance(deg, aim)
+            best = deg
+        }
+    }
+    best
+}
+
+priv fn cell(deg: u64) -> str { "123456789abcdef"[deg - 1..deg].clone() }
+
+/// Makes up one bar over a chord. Long notes and notes on the beat belong to the chord; the
+/// short ones between them step into the note that follows. `at` is the last note, updated.
+priv fn bar_of_melody(mut d: Dice, key: audio.Key, chord: Chord, rhythm: str, mut at: u64, low: u64, high: u64) -> str {
+    let onsets = [i for i in 0..rhythm.len() if rhythm.byte(i) == 'n']
+    let notes: Vec<u64> = []
+    for i in onsets {
+        if i % 4 == 0 {
+            // Up or down by as much as a fourth, and gently back to the middle.
+            let middle = (low + high) / 2
+            let up = if at + 1 < middle { true } else if at > middle + 1 { false } else { roll(mut d, 2) == 0 }
+            let leap = 1 + roll(mut d, 3)
+            let aim = if up { at + leap } else if at > low + leap { at - leap } else { low }
+            at = nearest(key, chord, aim, low, high)
+        }
+        notes.push(at)
+    }
+    // Every bar starts on a beat, so only later notes are left to connect.
+    for n in 1..onsets.len() {
+        if onsets[n] % 4 == 0 { continue }
+        let next = if n + 1 < onsets.len() { notes[n + 1] } else { notes[n] }
+        notes[n] = if notes[n - 1] > next { next + 1 } else if next > low { next - 1 } else { next + 1 }
+    }
+    let out = ""
+    let n: u64 = 0
+    for i in 0..rhythm.len() {
+        if rhythm.byte(i) == 'n' {
+            out.push(cell(notes[n]))
+            n += 1
+        } else {
+            out.push(rhythm[i..i + 1])
+        }
+    }
+    out
+}
+
+/// Eight bars over a four-bar progression: a phrase, then the same phrase with a new ending.
+priv fn melody(mut d: Dice, key: audio.Key, chords: str, low: u64, high: u64) -> str {
+    let changes = [chord_named(key, w.text) ?? Chord.on(key, 1, true, .Triad) for w in words(chords, 0)]
+    let first = RHYTHMS[roll(mut d, RHYTHMS.len())].clone()
+    let second = RHYTHMS[roll(mut d, RHYTHMS.len())].clone()
+    let at = (low + high) / 2
+    let phrase = ""
+    phrase.push(bar_of_melody(mut d, key, changes[0], first, mut at, low, high))
+    phrase.push(bar_of_melody(mut d, key, changes[1], second, mut at, low, high))
+    phrase.push(bar_of_melody(mut d, key, changes[2], first, mut at, low, high))
+    let out = phrase.clone()
+    let turn = at
+    let ending = roll(mut d, ENDINGS.len())
+    out.push(bar_of_melody(mut d, key, changes[3], ENDINGS[ending], mut turn, low, high))
+    out.push(phrase)
+    out.push(bar_of_melody(mut d, key, changes[3], ENDINGS[(ending + 1) % ENDINGS.len()], mut at, low, high))
+    out
+}
+
+/// One track, four bars to a line, steps in groups of eight.
+priv fn track(name: str, steps: str) -> str {
+    let out = "  "
+    std.text.push_pad_end(mut out, name, 11, std.text.Char(' '))
+    let at: u64 = 0
+    while at < steps.len() {
+        if at > 0 && at % 64 == 0 { out.push("\n           | ") } else if at > 0 && at % 16 == 0 { out.push(" | ") } else if at > 0 { out.push(" ") }
+        out.push(steps[at..at + 8])
+        at += 8
+    }
+    out.push("\n")
+    out
+}
+
+pub fn dream(seed: u64) -> str {
+    let d = Dice { state: seed }
+    let mood = MOODS[roll(mut d, MOODS.len())]
+    let scale = mood.scales[roll(mut d, 2)].clone()
+    let note = NOTES[roll(mut d, NOTES.len())].clone()
+    let key = audio.Key { root_pc: pitch_class(note) ?? 0, scale: scale_named(scale) ?? .Major }
+    let table = if scale == "major" { MAJOR } else if scale == "dorian" { DORIAN } else { MINOR }
+    let verse_chords = table[roll(mut d, 2)].clone()
+    let chorus_chords = table[2 + roll(mut d, 2)].clone()
+    let farewell = if scale == "major" { "IV V I I" } else if scale == "dorian" { "IV VII i i" } else { "iv V7 i i" }
+
+    let held = "x~~~~~~~~~~~~~~~"
+    let pad = if mood.pad == "strum" { "x.....x...x....." } else { held }
+    let kick = mood.kicks[roll(mut d, 2)].clone()
+    let hat = mood.hats[roll(mut d, 2)].clone()
+    let bass = mood.basses[roll(mut d, 2)].clone()
+    let arp = mood.arps[roll(mut d, 2)].clone()
+    let verse_tune = melody(mut d, key, verse_chords, 3, 9)
+    let chorus_tune = melody(mut d, key, chorus_chords, 5, 12)
+    // Two quiet bars, then two that rise into whatever comes next.
+    let lift = "................................x~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
+
+    let out = "# Dreamed by pulse from seed $seed. Change anything you like, then render it.\n\n"
+    out.push("title     ${FIRST[roll(mut d, 12)]} ${LAST[roll(mut d, 12)]}\n")
+    out.push("tempo     ${mood.slowest + roll(mut d, mood.tempo_range + 1)}\n")
+    out.push("key       $note $scale\nspace     ${mood.space}\nseed      $seed\n")
+
+    out.push("\nsection intro 4\n  chords     $verse_chords\n")
+    out.push(track("${mood.pad}:2>4", pad))
+    out.push(track("arp:2>4", arp))
+    if !mood.returns { out.push(track("heart:3", "X.x.....X.x.....")) }
+
+    out.push("\nsection verse 8\n  chords     $verse_chords\n")
+    out.push(track("kick:4", kick))
+    out.push(track("hat:3", hat))
+    out.push(track("bass:4", bass))
+    out.push(track("${mood.pad}:3", pad))
+    out.push(track(mood.lead, verse_tune))
+
+    out.push("\nsection chorus 8\n  chords     $chorus_chords\n")
+    out.push(track("kick:6", kick))
+    out.push(track("snare", mood.snare))
+    out.push(track("hat:5", hat))
+    out.push(track("bass", bass))
+    out.push(track("arp:4", arp))
+    out.push(track("${mood.pad}:5", pad))
+    out.push(track("${mood.second}:6", chorus_tune))
+
+    out.push("\nsection hush 4\n  chords     $verse_chords\n")
+    out.push(track("pad:4", held))
+    out.push(track("${mood.lead}:4", verse_tune[..64]))
+    out.push(track("riser:3", lift))
+
+    out.push("\nsection goodbye 4\n  chords     $farewell\n")
+    out.push(track("pad:4>2", "x~~~~~~~~~~~~~~~x~~~~~~~~~~~~~~~x~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"))
+    out.push(track("bass:3", "1~~~~~~~~~~~~~~~1~~~~~~~~~~~~~~~1~~~~~~~~~~~~~~~................"))
+    out.push(track("arp:4>1", "1.3.5.8.5.3.5.3.1.3.5.8.5.3.5.3.1.3.5.8.a.......8..............."))
+
+    out.push("\nplay intro verse chorus ${if mood.returns { "verse " } else { "" }}hush chorus goodbye\n")
+    out
+}

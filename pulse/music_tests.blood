@@ -1,0 +1,207 @@
+namespace pulse
+
+const D_MINOR: audio.Key = audio.Key { root_pc: 2, scale: .Minor }
+const C_MAJOR: audio.Key = audio.Key { root_pc: 0, scale: .Major }
+const A_HARMONIC: audio.Key = audio.Key { root_pc: 9, scale: .HarmonicMinor }
+
+/// The hits of the first track in a song's first section.
+priv fn hits_of(source: str) -> Vec<Hit> fails { Unreadable } {
+    let song = parse(source)?
+    song.sections[0].tracks[0].hits(song, song.sections[0], 0)
+}
+
+priv fn chord(key: audio.Key, name: str) -> Chord needs { std.test.Asserts } {
+    let found = chord_named(key, name)
+    assert found is .Some(_)
+    found ?? Chord.on(key, 1, true, .Triad)
+}
+
+test "degrees climb the scale and carry on past the octave" {
+    assert [offset(C_MAJOR, d) for d in 1..=8] == [0, 2, 4, 5, 7, 9, 11, 12]
+    assert [offset(D_MINOR, d) for d in 1..=8] == [0, 2, 3, 5, 7, 8, 10, 12]
+    assert offset(A_HARMONIC, 7) == 11
+    assert offset(C_MAJOR, 15) == 24
+}
+
+test "a note cell is a degree" {
+    assert degree('1') == 1 && degree('9') == 9 && degree('a') == 10 && degree('f') == 15
+}
+
+test "chords have the notes a musician expects" {
+    // B flat, F and C major in D minor.
+    assert root_pc(D_MINOR, chord(D_MINOR, "VI")) == 10
+    assert root_pc(D_MINOR, chord(D_MINOR, "III")) == 5
+    assert root_pc(D_MINOR, chord(D_MINOR, "VII")) == 0
+    // A7 in D minor has a C sharp that is not in the key.
+    let five = chord(D_MINOR, "V7")
+    assert root_pc(D_MINOR, five) == 9
+    assert five.third == 4 && five.fifth == 7 && five.seventh == .Some(10)
+    // G major 7 on the fourth degree, but a plain 7 on the fifth.
+    assert chord(C_MAJOR, "IV7").seventh == .Some(11)
+    assert chord(C_MAJOR, "V7").seventh == .Some(10)
+    // The chord on the seventh degree of a major key is diminished.
+    assert chord(C_MAJOR, "vii").fifth == 6
+    assert chord(C_MAJOR, "IVsus").third == 5
+}
+
+test "words that are not chords are not read as chords" {
+    for word in ["", "7", "IIII", "VIII", "iV", "V9", "Vsus7", "x", "sus"] { assert chord_named(C_MAJOR, word) is .None }
+}
+
+test "bass degrees follow the chord, and melodies follow the key" {
+    let song = parse("key D minor\nsection a 1\nchords V\nbass 1\nchip 3")?
+    let v = chord(D_MINOR, "V")
+    let bass = song.sections[0].tracks[0]
+    // A, C sharp, E and the next A.
+    let cells = "1358"
+    assert [bass.note(song, v, cells.byte(i)) for i in 0..4] == [33.0, 37.0, 40.0, 45.0]
+    // The third degree of D minor is F, whatever the chord.
+    assert song.sections[0].tracks[1].note(song, v, '3') == 65.0
+}
+
+test "octave signs move a track by twelve notes each" {
+    let song = parse("section a 1\nchip 1\nchip++ 1\nchip- 1")?
+    let notes = [t.note(song, Chord.on(C_MAJOR, 1, true, .Triad), '1') for t in song.sections[0].tracks]
+    assert notes == [60.0, 84.0, 48.0]
+}
+
+test "voices move by small steps from chord to chord, and never cross" {
+    let numerals = ["I", "ii", "iii", "IV", "V", "vi", "vii", "V7", "IVsus", "II", "bad"]
+    for root_pc in 0..12 {
+        let key = audio.Key { root_pc: root_pc.to_u8(), scale: .Major }
+        let chords = [chord_named(key, n) ?? Chord.on(key, 1, true, .Triad) for n in numerals]
+        for from in chords {
+            let first = voice(key, from, 0, .None)
+            for to in chords {
+                let next = voice(key, to, 0, .Some(first.clone()))
+                assert next.root < next.upper[0] && next.upper[0] < next.upper[1] && next.upper[1] < next.upper[2]
+                for i in 0..3 { assert distance(first.upper[i], next.upper[i]) <= 7 }
+            }
+        }
+    }
+}
+
+test "a voicing holds exactly the notes of its chord" {
+    let v7 = chord(C_MAJOR, "V7")
+    let v = voice(C_MAJOR, v7, 0, .None)
+    assert v.root % 12 == 7
+    // The upper voices leave the root to the tenor, so that the seventh is heard.
+    let pcs = [n % 12 for n in v.upper]
+    pcs.sort()
+    assert pcs == [2, 5, 11]
+}
+
+test "chords change on their own steps and repeat with the section" {
+    let song = parse("section a 4\nchords | I | IV V |\npad x")?
+    let all = song.sections[0].voicings(song, .None)
+    assert [v.step for v in all] == [0, 16, 24, 32, 48, 56]
+    assert chord_at(all, 0).chord.degree == 1
+    assert chord_at(all, 23).chord.degree == 4
+    assert chord_at(all, 24).chord.degree == 5
+    assert chord_at(all, 63).chord.degree == 5
+}
+
+test "steps fall on the grid" {
+    // A sixteenth at 120 beats per minute is an eighth of a second.
+    let hits = hits_of("tempo 120\nsection a 1\nkick x...x..x........")?
+    assert [h.at_ns for h in hits] == [0, 500_000_000, 875_000_000]
+}
+
+test "swing delays every second step and nothing else" {
+    let hits = hits_of("tempo 120\nswing 60\nsection a 1\nkick xxxx")?
+    assert hits.len() == 16
+    // 60 percent of a pair of steps, which is 25 ms late.
+    assert [h.at_ns for h in hits[..4]] == [0, 150_000_000, 250_000_000, 400_000_000]
+}
+
+test "a hold lasts until the next step that is not a hold" {
+    let hits = hits_of("tempo 120\nsection a 2\nchip 1~~~.... 2....... | ........ ....3~~~")?
+    assert [h.step for h in hits] == [0, 8, 28]
+    assert [h.hold_ns for h in hits] == [500_000_000, 125_000_000, 500_000_000]
+}
+
+test "a held note stops at the end of its section" {
+    let song = parse("tempo 120\nsection a 1\nchip 1~~~~~~~~~~~~~~~\nsection b 1\nchip 1...")?
+    let hits = song.sections[0].tracks[0].hits(song, song.sections[0], 0)
+    assert hits[0].hold_ns == 2_000_000_000
+    let later = song.sections[1].tracks[0].hits(song, song.sections[1], 16)
+    assert later[0].step == 16
+}
+
+test "note players stray from the grid by a few milliseconds, drums do not" {
+    let notes = hits_of("tempo 120\nsection a 4\nchip 1")?
+    for h in notes { assert distance(h.at_ns, h.step * 125_000_000) <= 4_100_000 }
+    assert notes.any { h => h.at_ns != h.step * 125_000_000 }
+    for h in hits_of("tempo 120\nsection a 4\nhat x")? { assert h.at_ns == h.step * 125_000_000 }
+}
+
+test "levels ramp over the section, and accents stand out" {
+    let ramp = hits_of("section a 4\nkick:1>9 x")?
+    for i in 1..ramp.len() { assert ramp[i].gain > ramp[i - 1].gain }
+    // Level 1 is 8 dB below normal, and an ordinary hit is 0.78.
+    assert std.f32.abs(audio.lin_to_db((ramp[0].gain / 0.78).to_f64()) + 8.0) < 0.01
+    let hits = hits_of("section a 1\nsnare X.x.o...")?
+    assert hits[0].gain > hits[1].gain && hits[1].gain > hits[2].gain
+}
+
+test "lengths include repeats and time to ring out" {
+    let song = parse("tempo 120\nmeter 3/4\nspace dry\nsection a 2\nsection b 1\nplay a b a")?
+    assert song.bars() == 5
+    // 15 beats of half a second, then 1.5 seconds.
+    assert song.length_ns() == 9_000_000_000
+    assert clock(song.length_ns()) == "0:09"
+    assert clock(59_600_000_000) == "1:00"
+    assert clock(605_000_000_000) == "10:05"
+}
+
+/// Two bars that use every instrument at once.
+priv fn crowd() -> str {
+    let out = "tempo 200\nspace dry\nsection a 2\nchords i | IV V\n"
+    for i in INSTRUMENTS {
+        let steps = match i.kind {
+            .Drum => "X.xo"
+            .Follow => "1.5~8..a"
+            .Melody => "1.3~f..5"
+            .Chord => "X..."
+            .Effect => "x~~~~~~~"
+        }
+        out.push("${i.name}:9 $steps\n")
+    }
+    out
+}
+
+test "every instrument sounds on its own, and is quiet when it has nothing to play" {
+    for line in crowd().lines()[4..] {
+        let song = parse("tempo 200\nspace dry\nsection a 1\n$line")?
+        let buf = song.score().bounce_raw(audio.KitBank.empty())
+        let peak = std.f32.MIN
+        for x in buf.samples {
+            assert x.is_finite()
+            peak = std.num.max(peak, std.f32.abs(x))
+        }
+        assert peak > 0.01
+    }
+    let silent = parse("tempo 200\nspace dry\nsection a 1\nkick ....")?.render()
+    for x in silent.samples { assert std.f32.abs(x) < 0.0001 }
+}
+
+test "the same song gives the same bytes, and another seed does not" {
+    let song = parse(crowd())?
+    let once = audio.encode_wav_i16(song.render())?
+    assert once == audio.encode_wav_i16(song.render())?
+    assert once != audio.encode_wav_i16(parse("seed 2\n${crowd()}")?.render())?
+}
+
+test "a crowded song is as long as promised, reaches its loudness and does not clip" {
+    let song = parse("loudness -14\n${crowd()}")?
+    let buf = song.render()
+    let frames = (song.length_ns().to_f64() * 48_000.0 / 1.0e9).to_u64()
+    assert distance(buf.frames(), frames) <= 1
+    let stats = audio.measure_lufs(buf.samples, buf.sample_rate)
+    assert std.f32.abs(stats.integrated_lufs + 14.0) < 1.0
+    assert stats.true_peak_dbtp <= -0.9
+    assert stats.clipped_samples == 0
+    // Silence on both ends, so that players do not click.
+    assert std.f32.abs(buf.samples[0]) < 0.001
+    assert std.f32.abs(buf.samples[buf.samples.len() - 1]) < 0.001
+}

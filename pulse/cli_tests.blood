@@ -1,0 +1,203 @@
+namespace pulse
+
+const SMALL: str = "title Tiny\ntempo 240\nspace dry\nsection a 1\nkick x...\n"
+
+/// Runs the program and returns its exit status, what it printed, and what it complained about.
+priv fn cli(args: Vec<str>) -> (u8, str, str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    let status = run(args)?
+    (status, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+}
+
+test "a song becomes a WAV file and a summary" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.write_text("tiny.pulse", SMALL)?
+        let (status, out, err) = cli(["tiny.pulse", "-o", "out.wav"])?
+        assert status == 0
+        assert err == ""
+        assert out.contains("Tiny") && out.contains("C major, 240 bpm, 1 bar\n")
+        // One bar at 240 bpm is a second, and a dry room rings for a second and a half.
+        assert out.contains("length    0:03")
+        assert out.contains("LUFS") && out.contains("dBTP") && out.contains("to out.wav")
+        assert !out.contains("\x1b")
+        let wav = std.sys.Fs.read("out.wav")?
+        assert wav.len() == 44 + 120_000 * 4
+        assert wav[0] == 'R' && wav[1] == 'I' && wav[2] == 'F' && wav[3] == 'F'
+    }
+}
+
+test "without -o the file is named after the song" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/songs")?
+        std.sys.write_text("/songs/tiny.v2.pulse", SMALL)?
+        let (status, _, _) = cli(["/songs/tiny.v2.pulse"])?
+        assert status == 0
+        assert std.sys.Fs.exists("tiny.v2.wav")?
+    }
+}
+
+test "a silent song is called silent" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.write_text("hush.pulse", "tempo 240\nspace dry\nsection a 1\n")?
+        let (status, out, _) = cli(["hush.pulse"])?
+        assert status == 0
+        assert out.contains("loudness  silent") && out.contains("peak      silent")
+    }
+}
+
+test "--check writes nothing but a line" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.write_text("tiny.pulse", SMALL)?
+        let (status, out, err) = cli(["tiny.pulse", "--check"])?
+        assert status == 0
+        assert out == "♥ Tiny: C major, 240 bpm, 1 bar, 0:03\n"
+        assert err == ""
+        assert !std.sys.Fs.exists("tiny.wav")?
+    }
+}
+
+test "faults go to standard error with the line and a caret" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.write_text("bad.pulse", "section a 1\n\tkick x..q\n")?
+        let (status, out, err) = cli(["bad.pulse", "-o", "bad.wav"])?
+        assert status == 1
+        assert out == ""
+        assert err == "bad.pulse:2:10: 'q' is not a step for kick, expected x, X, o or .\n     kick x..q\n             ^\n"
+        assert !std.sys.Fs.exists("bad.wav")?
+    }
+}
+
+test "a long line is cut to the part with the fault" {
+    let source = "section a 1\nkick ${std.text.repeat("x", 300)}q"
+    let shown = show_faults("s", source, [Fault { line: 2, col: 306, text: "here" }], Ink { on: false })
+    let lines = shown.lines()
+    assert lines[1].len() < 100
+    assert lines[1].byte(lines[2].len() - 1) == 'q'
+}
+
+test "files that cannot be read or written are explained" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.write_text("tiny.pulse", SMALL)?
+        std.sys.write_text("huge.pulse", std.text.repeat("# all comment\n", 20_000))?
+        std.sys.Fs.make_dir_all("/folder")?
+        assert run(["none.pulse", "-o", "x.wav"])? == 1
+        assert run(["huge.pulse", "-o", "x.wav"])? == 1
+        assert run(["/folder", "-o", "x.wav"])? == 1
+        let (status, out, err) = cli(["tiny.pulse", "-o", "/nowhere/x.wav"])?
+        assert status == 1
+        assert out == ""
+        assert err.lines() == [
+            "pulse: cannot read none.pulse: No such file or directory"
+            "pulse: cannot read huge.pulse: it is not a file of at most 256 KB"
+            "pulse: cannot read /folder: Is a directory"
+            "pulse: cannot write /nowhere/x.wav: No such file or directory"
+        ]
+        assert !std.sys.Fs.exists("x.wav")?
+    }
+}
+
+test "a song is never written over itself" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.write_text("odd.wav", SMALL)?
+        let (status, _, err) = cli(["odd.wav"])?
+        assert status == 1
+        assert err.contains("is the song itself")
+        assert std.sys.Fs.read_text("odd.wav")? == SMALL
+    }
+}
+
+test "mistakes on the command line get a reason and the help text" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let cases: Vec<Vec<str>> = [
+            ["-o"], ["a", "b"], ["--dream"], ["--dream", "x"], ["--dream", "-1"], ["a", "--dream", "1"]
+            ["--loud", "a"], ["a", "-o", "b.mp3"], ["a", "--check", "-o", "b.wav"], ["--check"]
+        ]
+        for args in cases {
+            let (status, out, err) = cli(args)?
+            assert status == 2
+            assert out == ""
+            assert err.contains("pulse SONG.pulse")
+        }
+        let (status, out, _) = cli(["--help"])?
+        assert status == 0
+        assert out == HELP
+    }
+}
+
+test "colour is for terminals, unless NO_COLOR is set" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.write_text("tiny.pulse", SMALL)?
+        std.sys.Stdio.Capture.set_tty(true)
+        let (_, out, _) = cli(["tiny.pulse", "--check"])?
+        assert out.contains("\x1b[38;5;203m♥")
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.write_text("tiny.pulse", SMALL)?
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Env.Test.set("NO_COLOR", "1")
+        let (_, out, _) = cli(["tiny.pulse", "--check"])?
+        assert !out.contains("\x1b")
+    }
+}
+
+test "a dream is printed as a song that reads back" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let (status, out, err) = cli(["--dream", "42"])?
+        assert status == 0
+        assert out == dream(42)
+        assert err == ""
+        std.sys.write_text("dream.pulse", out)?
+        assert run(["dream.pulse", "--check"])? == 0
+    }
+}
+
+test "every dream is a playable song with an opening, a chorus and an ending" {
+    let titles: Map<str, u64> = Map.new()
+    for seed in 0..300 {
+        let text = dream(seed)
+        assert text == dream(seed)
+        let song = parse(text)?
+        assert song.seed == seed
+        assert song.length_ns() > 60_000_000_000 && song.length_ns() < 200_000_000_000
+        assert song.sections[song.play[0]].name == "intro"
+        assert song.sections[song.play[song.play.len() - 1]].name == "goodbye"
+        titles.insert(song.title.clone(), seed)
+    }
+    assert titles.len() > 80
+    // The largest seed there is.
+    assert parse(dream(std.u64.MAX))?.seed == std.u64.MAX
+}
+
+test "dreamed melodies land on chord notes on the beat" {
+    for seed in 0..60 {
+        let song = parse(dream(seed))?
+        for section in song.sections {
+            let voicings = section.voicings(song, .None)
+            for t in section.tracks {
+                if !(INSTRUMENTS[t.instrument].kind is .Melody) { continue }
+                for h in t.hits(song, section, 0) {
+                    if h.step % 4 == 0 { assert in_chord(song.key, chord_at(voicings, h.step).chord, degree(h.cell)) }
+                }
+            }
+        }
+    }
+}
+
+test "the picture shows loud and quiet, with each section named below its start" {
+    let song = parse("tempo 240\nspace dry\nsection quiet 2\nkick:1 x...\nsection loud 2\nkick:9 X...\nboom:9 X...")?
+    let picture = [c for c in wave(song.render(), 24).chars()]
+    assert picture.len() == 24
+    assert picture[2] < picture[12]
+    // The song lasts 5.5 seconds, and the loud part starts after 2 of them.
+    assert landmarks(song, 24) == "quiet   loud"
+}
+
+test "the songs in this folder have no faults" {
+    provide { std.sys.SystemFs } {
+        // The tests may be started here or at the top of the repository.
+        let folder = if std.sys.Fs.exists("songs/first.pulse")? { "songs" } else { "pulse/songs" }
+        for name in ["first", "kites", "tide"] {
+            let song = parse(std.sys.Fs.read_text("$folder/$name.pulse")?)?
+            assert song.length_ns() > 70_000_000_000
+        }
+    }
+}
