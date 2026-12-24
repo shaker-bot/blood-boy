@@ -1,0 +1,152 @@
+/// Turns a section into timed hits: chords voiced so that their notes move as little as possible,
+/// and every step given its time, length and level.
+namespace pulse
+
+/// Where the three upper notes of a chord may start, as MIDI notes.
+const UPPER_LOW: u64 = 55
+const UPPER_HIGH: u64 = 66
+/// The middle of the range the upper notes are drawn back to.
+const UPPER_HOME: u64 = 64
+
+/// A chord as it is played: a root in the tenor, and three notes above it.
+@derive(Eq, Show)
+pub struct Voicing {
+    pub step: u64 = 0
+    pub chord: Chord
+    pub root: u64
+    pub upper: [u64; 3]
+}
+
+/// One step that sounds.
+@derive(Copy)
+pub struct Hit {
+    /// Steps from the start of the song.
+    pub step: u64
+    pub at_ns: u64
+    /// How long it is held, up to the end of its last `~`.
+    pub hold_ns: u64
+    /// The character that was written: `x`, `X`, `o`, `1` to `9` or `a` to `f`.
+    pub cell: u8
+    /// Loudness, where 1 is the normal level on a strong beat.
+    pub gain: f32
+}
+
+priv fn distance(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// Picks the inversion whose notes lie closest to the previous chord's.
+pub fn voice(key: audio.Key, chord: Chord, step: u64, before: Option<Voicing>) -> Voicing {
+    let pc = root_pc(key, chord)
+    let above = [pc + chord.third, pc + chord.fifth, pc + (chord.seventh ?? 0)]
+    let last: [u64; 3] = if before is .Some(v) { v.upper } else { [60, 64, 67] }
+    let best: Option<[u64; 3]> = .None
+    let cost = std.u64.MAX
+    let orders: [[u64; 3]; 6] = [[0, 1, 2], [1, 2, 0], [2, 0, 1], [0, 2, 1], [1, 0, 2], [2, 1, 0]]
+    for order in orders {
+        let low = place(above[order[0]], UPPER_LOW)
+        while low <= UPPER_HIGH {
+            let mid = place(above[order[1]], low + 1)
+            let high = place(above[order[2]], mid + 1)
+            // Closed positions only: an open one would leave a hole in the middle.
+            if high - low < 12 {
+                let moved = distance(low, last[0]) + distance(mid, last[1]) + distance(high, last[2])
+                let drift = distance((low + mid + high) / 3, UPPER_HOME)
+                if moved * 2 + drift < cost {
+                    cost = moved * 2 + drift
+                    best = .Some([low, mid, high])
+                }
+            }
+            low += 12
+        }
+    }
+    Voicing { step, chord, root: place(pc, 43), upper: best ?? last }
+}
+
+/// Every chord of a section in order, carrying on from the last chord of the section before.
+pub fn Section.voicings(section: Section, song: Song, before: Option<Voicing>) -> Vec<Voicing> {
+    let out: Vec<Voicing> = []
+    let last = before
+    let total = section.bars * song.steps_per_bar()
+    let turn: u64 = 0
+    while turn < total {
+        for change in section.changes {
+            let next = voice(song.key, change.chord, turn + change.step, last)
+            last = .Some(next.clone())
+            out.push(next)
+        }
+        turn += section.cycle
+    }
+    out
+}
+
+/// The chord sounding at a step of the section.
+pub fn chord_at(voicings: Vec<Voicing>, step: u64) -> Voicing {
+    let now: u64 = 0
+    for i in 0..voicings.len() {
+        if voicings[i].step <= step { now = i }
+    }
+    voicings[now].clone()
+}
+
+/// Decibels per level, so that 9 is 8 dB above normal and 1 is 8 dB below it.
+const LEVEL_DB: f32 = 2.0
+
+/// The track's level at a point of its section, 0 at the start and 1 at the end.
+pub fn Track.level(t: Track, along: f32) -> f32 {
+    let level = t.from.to_f32() + (t.to.to_f32() - t.from.to_f32()) * along
+    audio.db_to_lin((level - 5.0) * LEVEL_DB)
+}
+
+/// Notes on the beat are a little louder than notes between beats, as a player would have them.
+priv fn accent(cell: u8, step: u64) -> f32 {
+    if cell == 'X' { 1.0 }
+    else if cell == 'x' { 0.78 }
+    else if cell == 'o' { 0.42 }
+    else if step % 4 == 0 { 0.96 }
+    else if step % 2 == 0 { 0.86 }
+    else { 0.78 }
+}
+
+/// The hits of one track, when its section starts `first` steps into the song.
+pub fn Track.hits(t: Track, song: Song, section: Section, first: u64) -> Vec<Hit> {
+    let groove = song.groove()
+    let straight = INSTRUMENTS[t.instrument].kind is .Drum | .Effect
+    let total = section.bars * song.steps_per_bar()
+    let out: Vec<Hit> = []
+    for i in 0..total {
+        let cell = t.steps.byte(i % t.steps.len())
+        if cell == '.' || cell == '~' { continue }
+        let end = i + 1
+        while end < total && t.steps.byte(end % t.steps.len()) == '~' { end += 1 }
+        let step = first + i
+        // Drums sit on the grid. Players of notes may be up to 4 ms early or late.
+        let start = groove.swung_step_ns(step)
+        let at_ns = if straight { start } else { groove.step_time_ns(step.to_u32(), t.instrument.to_u32()) }
+        let touch = audio.hash_event_seed(song.seed, t.instrument.to_u32(), step.to_u32())
+        let human = if straight { 1.0 } else { 1.0 + 0.05 * audio.rng_bipolar(mut touch) }
+        out.push(Hit {
+            step
+            at_ns
+            hold_ns: groove.swung_step_ns(first + end) - start
+            cell
+            gain: t.level(i.to_f32() / total.to_f32()) * accent(cell, i % song.steps_per_bar()) * human
+        })
+    }
+    out
+}
+
+/// The scale degree a note's character stands for: `1` to `9`, then `a` is 10.
+pub fn degree(cell: u8) -> u64 {
+    if cell <= '9' { (cell - '0').to_u64() } else { (cell - 'a').to_u64() + 10 }
+}
+
+/// The MIDI note a melody or bass step plays, before the instrument's own tuning.
+pub fn Track.note(t: Track, song: Song, chord: Chord, cell: u8) -> f32 {
+    let instrument = INSTRUMENTS[t.instrument]
+    let low = instrument.low.to_u64()
+    let base = if instrument.kind is .Follow {
+        place(root_pc(song.key, chord), low) + chord.offset(song.key, degree(cell))
+    } else {
+        place(song.key.root_pc.to_u64(), low) + offset(song.key, degree(cell))
+    }
+    base.to_f32() + (t.octave * 12).to_f32()
+}

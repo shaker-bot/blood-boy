@@ -1,0 +1,606 @@
+/// Reads a song file. Every problem is reported with its line, its column and what was expected.
+namespace pulse
+
+@derive(Eq, Show)
+pub struct Fault {
+    pub line: u64
+    /// Counted in characters from 1.
+    pub col: u64
+    pub text: str
+}
+
+/// A song that could not be read, with every fault found in it.
+pub struct Unreadable { pub faults: Vec<Fault> }
+
+const MAX_FAULTS: u64 = 12
+const MAX_TITLE: u64 = 80
+const MAX_QUOTE: u64 = 30
+const SETTINGS: [str; 9] = ["title", "tempo", "key", "meter", "swing", "space", "pump", "loudness", "seed"]
+const NUMERALS: [str; 7] = ["I", "II", "III", "IV", "V", "VI", "VII"]
+
+/// A word and the byte it starts at in its line.
+priv struct Word {
+    text: str
+    at: u64
+}
+
+/// One request to play a section, and where it was written.
+priv struct Turn {
+    name: str
+    line: u64
+    col: u64
+}
+
+priv struct Reader {
+    song: Song = Song {}
+    faults: Vec<Fault> = []
+    line: u64 = 0
+    /// The current line without its comment.
+    text: str = ""
+    /// The line each setting was given on.
+    seen: Map<str, u64> = Map.new()
+    starts: Vec<Turn> = []
+    turns: Vec<Turn> = []
+    /// Set while the last line was a track, so that a line starting with `|` can carry it on.
+    in_track: bool = false
+    /// The current track has a fault already; one report is enough.
+    broken: bool = false
+    /// The current track uses `|`, and the steps since the last one.
+    barred: bool = false
+    bar: u64 = 0
+    end_line: u64 = 0
+    end_col: u64 = 0
+}
+
+/// Column of byte `at`, counted in characters from 1.
+priv fn column(text: str, at: u64) -> u64 {
+    let n: u64 = 1
+    for i in 0..std.num.min(at, text.len()) {
+        // Continuation bytes of a UTF-8 character do not start a column.
+        if (text.byte(i) & 0xC0) != 0x80 { n += 1 }
+    }
+    n
+}
+
+/// A word from the song in quotes, cut short if it goes on and on.
+priv fn quote(word: str) -> str {
+    let chars = [c for c in printable(word).chars()]
+    let out = "'"
+    for i in 0..std.num.min(chars.len(), MAX_QUOTE) { out.push(std.text.from_scalar(chars[i])) }
+    if chars.len() > MAX_QUOTE { out.push("...") }
+    out.push("'")
+    out
+}
+
+priv fn report(mut r: Reader, line: u64, col: u64, text: str) {
+    if r.faults.len() < MAX_FAULTS { r.faults.push(Fault { line, col, text: text.clone() }) }
+}
+
+priv fn fault(mut r: Reader, at: u64, text: str) {
+    report(mut r, r.line, column(r.text, at), text)
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' }
+
+/// Cuts a comment: a `#` at the start or after a space. `F#` is a note name.
+priv fn uncomment(line: str) -> str {
+    for i in 0..line.len() {
+        if line.byte(i) == '#' && (i == 0 || is_space(line.byte(i - 1))) { return line[..i].clone() }
+    }
+    line.clone()
+}
+
+priv fn words(text: str, from: u64) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let start = from
+    for i in from..=text.len() {
+        if i == text.len() || is_space(text.byte(i)) {
+            if i > start { out.push(Word { text: text[start..i].clone(), at: start }) }
+            start = i + 1
+        }
+    }
+    out
+}
+
+/// " Did you mean 'kick'?" when a known name is close, otherwise nothing.
+priv fn suggest(word: str, known: Vec<str>) -> str {
+    let best: u64 = 3
+    let out = ""
+    for k in known {
+        let far = std.text.damerau_levenshtein(word, k, 2) ?? continue
+        if far < best && far < word.len() {
+            best = far
+            out = " Did you mean '$k'?"
+        }
+    }
+    out
+}
+
+priv fn is_setting(name: str) -> bool {
+    for s in SETTINGS { if s == name { return true } }
+    false
+}
+
+priv fn instrument_names() -> Vec<str> { [i.name.clone() for i in INSTRUMENTS] }
+
+priv fn instrument_named(name: str) -> Option<u64> {
+    for i in 0..INSTRUMENTS.len() { if INSTRUMENTS[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The one value of a setting, or a fault when there is none or more than one.
+priv fn single(mut r: Reader, args: Vec<Word>, name: str, want: str) -> Option<Word> {
+    if args.len() == 0 {
+        fault(mut r, r.text.trim_end().len(), "$name has no value, expected $want")
+        return .None
+    }
+    if args.len() > 1 {
+        fault(mut r, args[1].at, "${quote(args[1].text)} is one word too many, expected $want")
+        return .None
+    }
+    .Some(Word { text: args[0].text.clone(), at: args[0].at })
+}
+
+priv fn number(mut r: Reader, args: Vec<Word>, name: str, lo: f64, hi: f64) -> Option<f64> {
+    let want = "a number from ${lo.to_i64()} to ${hi.to_i64()}"
+    let word = single(mut r, args, name, want)?
+    let n = (try std.num.parse_f64(word.text)).ok()
+    if n is .Some(v) {
+        if v >= lo && v <= hi { return .Some(v) }
+    }
+    fault(mut r, word.at, "$name cannot be ${quote(word.text)}, expected $want")
+    .None
+}
+
+/// Pitch class of `C`, `F#` or `Bb`.
+priv fn pitch_class(name: str) -> Option<u8> {
+    if name.len() == 0 || name.len() > 2 { return .None }
+    let natural: u64 = match std.text.ascii_upper(name.byte(0)) {
+        'C' => 0, 'D' => 2, 'E' => 4, 'F' => 5, 'G' => 7, 'A' => 9, 'B' => 11
+        _ => return .None
+    }
+    if name.len() == 1 { return .Some(natural.to_u8()) }
+    match name.byte(1) {
+        '#' => .Some(((natural + 1) % 12).to_u8())
+        'b' => .Some(((natural + 11) % 12).to_u8())
+        _ => .None
+    }
+}
+
+priv fn scale_named(name: str) -> Option<audio.ScaleKind> {
+    match name {
+        "major" => .Some(.Major)
+        "minor" => .Some(.Minor)
+        "dorian" => .Some(.Dorian)
+        "phrygian" => .Some(.Phrygian)
+        "harmonic" => .Some(.HarmonicMinor)
+        _ => .None
+    }
+}
+
+priv fn read_key(mut r: Reader, args: Vec<Word>) {
+    let want = "a note and a scale, such as D minor"
+    if args.len() != 2 {
+        let at = if args.len() > 2 { args[2].at } else { r.text.trim_end().len() }
+        fault(mut r, at, "key needs $want")
+        return
+    }
+    let .Some(root_pc) = pitch_class(args[0].text) else {
+        fault(mut r, args[0].at, "there is no note ${quote(args[0].text)}, expected A to G with an optional # or b")
+        return
+    }
+    let .Some(scale) = scale_named(args[1].text) else {
+        fault(mut r, args[1].at, "there is no scale ${quote(args[1].text)}, expected major, minor, dorian, phrygian or harmonic")
+        return
+    }
+    r.song.key = audio.Key { root_pc, scale }
+    let letter = args[0].text[..1].clone()
+    r.song.key_name = "${std.text.ascii_upper_str(letter)}${args[0].text[1..]} ${args[1].text}"
+}
+
+priv fn read_setting(mut r: Reader, head: Word, args: Vec<Word>) {
+    let name = head.text
+    if r.song.sections.len() > 0 {
+        fault(mut r, head.at, "$name belongs at the top, before the first section")
+        return
+    }
+    if r.seen.lookup(name) is .Some(line) {
+        fault(mut r, head.at, "$name is set twice, first on line $line")
+        return
+    }
+    r.seen.insert(name.clone(), r.line)
+    match name {
+        "title" => {
+            if args.len() == 0 {
+                fault(mut r, r.text.trim_end().len(), "title has no value, expected some words")
+                return
+            }
+            let title = r.text[args[0].at..].trim()
+            if column(title, title.len()) > MAX_TITLE + 1 {
+                fault(mut r, args[0].at, "the title is too long, expected at most $MAX_TITLE characters")
+                return
+            }
+            r.song.title = printable(title)
+        }
+        "tempo" => if number(mut r, args, name, MIN_TEMPO, MAX_TEMPO) is .Some(n) { r.song.tempo = n }
+        "key" => read_key(mut r, args)
+        "meter" => {
+            let want = "2/4, 3/4, 4/4, 5/4, 6/4 or 7/4"
+            let .Some(word) = single(mut r, args, name, want) else { return }
+            let m = word.text
+            if m.len() == 3 && m.ends_with("/4") && m.byte(0) >= '2' && m.byte(0) <= '7' {
+                r.song.beats = (m.byte(0) - '0').to_u64()
+            } else {
+                fault(mut r, word.at, "meter cannot be ${quote(m)}, expected $want")
+            }
+        }
+        "swing" => if number(mut r, args, name, 50.0, 70.0) is .Some(n) { r.song.swing = n.to_f32() }
+        "space" => {
+            let want = "dry, room, hall or cathedral"
+            let .Some(word) = single(mut r, args, name, want) else { return }
+            match word.text {
+                "dry" => r.song.space = .Dry
+                "room" => r.song.space = .Room
+                "hall" => r.song.space = .Hall
+                "cathedral" => r.song.space = .Cathedral
+                _ => fault(mut r, word.at, "space cannot be ${quote(word.text)}, expected $want")
+            }
+        }
+        "pump" => if number(mut r, args, name, 0.0, 12.0) is .Some(n) { r.song.pump = n.to_f32() }
+        "loudness" => if number(mut r, args, name, -30.0, -10.0) is .Some(n) { r.song.loudness = n.to_f32() }
+        _ => {
+            let want = "a whole number, 0 or more"
+            let .Some(word) = single(mut r, args, name, want) else { return }
+            if (try std.num.parse_u64(word.text)).ok() is .Some(n) {
+                r.song.seed = n
+            } else {
+                fault(mut r, word.at, "seed cannot be ${quote(word.text)}, expected $want")
+            }
+        }
+    }
+}
+
+priv fn read_section(mut r: Reader, args: Vec<Word>) {
+    let want = "a name and a number of bars, such as: section verse 8"
+    // A faulty header still opens a section, so that its tracks are not reported as strays.
+    // 0 bars stands for a length nobody knows, which its patterns are not measured against.
+    let section = Section { name: "", bars: 0 }
+    if args.len() > 0 { section.name = args[0].text.clone() }
+    if args.len() != 2 {
+        let at = if args.len() > 2 { args[2].at } else { r.text.trim_end().len() }
+        fault(mut r, at, "section needs $want")
+    } else {
+        for old in r.starts {
+            if old.name == section.name {
+                fault(mut r, args[0].at, "there is already a section called ${quote(old.name)}, on line ${old.line}")
+                break
+            }
+        }
+        let bars = std.num.parse_u64(args[1].text) ?? 0
+        if bars >= 1 && bars <= MAX_BARS {
+            section.bars = bars
+        } else {
+            fault(mut r, args[1].at, "a section cannot last ${quote(args[1].text)} bars, expected a whole number from 1 to $MAX_BARS")
+        }
+    }
+    if r.song.sections.len() == MAX_SECTIONS {
+        fault(mut r, 0, "too many sections, expected at most $MAX_SECTIONS")
+        return
+    }
+    let steps = r.song.steps_per_bar()
+    section.cycle = steps
+    let home = Chord.on(r.song.key, 1, r.song.key.scale is .Major, .Triad)
+    section.changes.push(Change { step: 0, chord: home })
+    let col = if args.len() > 0 { column(r.text, args[0].at) } else { 1 }
+    r.starts.push(Turn { name: section.name.clone(), line: r.line, col })
+    r.song.sections.push(move section)
+}
+
+/// `vi`, `V7` or `IVsus`: upper case is major, lower case is minor.
+priv fn chord_named(key: audio.Key, word: str) -> Option<Chord> {
+    let n: u64 = 0
+    while n < word.len() && (word.byte(n) == 'I' || word.byte(n) == 'V' || word.byte(n) == 'i' || word.byte(n) == 'v') { n += 1 }
+    let numeral = word[..n].clone()
+    let upper = std.text.ascii_upper_str(numeral)
+    let bright = numeral == upper
+    if !bright && numeral != std.text.ascii_lower_str(numeral) { return .None }
+    let shape: Shape = match word[n..] {
+        "" => .Triad
+        "7" => .Seventh
+        "sus" => .Suspended
+        _ => return .None
+    }
+    for i in 0..NUMERALS.len() {
+        if NUMERALS[i] == upper { return .Some(Chord.on(key, i + 1, bright, shape)) }
+    }
+    .None
+}
+
+/// Chords separated by spaces last a bar each. Between `|` marks, they share the bar equally.
+priv fn read_chords(mut r: Reader, head: Word) {
+    let per_bar = r.song.steps_per_bar()
+    let at_section = r.song.sections.len() - 1
+    let barred = r.text.contains("|")
+    // Each inner list is one bar.
+    let bars: Vec<Vec<Chord>> = []
+    let last = head.at + head.text.len()
+    for word in words(r.text.replace("|", " "), last) {
+        let .Some(chord) = chord_named(r.song.key, word.text) else {
+            fault(mut r, word.at, "there is no chord ${quote(word.text)}, expected a numeral from I to VII or i to vii, with 7 or sus after it if you like")
+            return
+        }
+        if bars.len() == 0 || !barred || r.text[last..word.at].contains("|") { bars.push([]) }
+        bars[bars.len() - 1].push(chord)
+        last = word.at + word.text.len()
+    }
+    if bars.len() == 0 {
+        fault(mut r, r.text.trim_end().len(), "chords has no value, expected chords such as: i VI III VII")
+        return
+    }
+    let length = r.song.sections[at_section].bars
+    if length % bars.len() != 0 {
+        fault(mut r, head.at, "${plural(bars.len(), "bar")} of chords will not repeat evenly in ${plural(length, "bar")}")
+        return
+    }
+    let changes: Vec<Change> = []
+    for b in 0..bars.len() {
+        let count = bars[b].len()
+        if per_bar % count != 0 {
+            fault(mut r, head.at, "$count chords cannot share a bar of $per_bar steps equally")
+            return
+        }
+        for i in 0..count {
+            changes.push(Change { step: b * per_bar + i * (per_bar / count), chord: bars[b][i] })
+        }
+    }
+    r.song.sections[at_section].changes = move changes
+    r.song.sections[at_section].cycle = bars.len() * per_bar
+}
+
+pub fn plural(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+priv fn allowed(kind: Kind) -> str {
+    match kind {
+        .Drum => "x, X, o or ."
+        .Follow | .Melody => "1 to 9, a to f, ~ or ."
+        .Chord => "x, X, o, ~ or ."
+        .Effect => "x, ~ or ."
+    }
+}
+
+priv fn is_step(kind: Kind, c: u8) -> bool {
+    if c == '.' { return true }
+    match kind {
+        .Drum => c == 'x' || c == 'X' || c == 'o'
+        .Follow | .Melody => (c >= '1' && c <= '9') || (c >= 'a' && c <= 'f') || c == '~'
+        .Chord => c == 'x' || c == 'X' || c == 'o' || c == '~'
+        .Effect => c == 'x' || c == '~'
+    }
+}
+
+/// Adds the steps on this line, from byte `from`, to the current track.
+priv fn read_steps(mut r: Reader, from: u64) {
+    let per_bar = r.song.steps_per_bar()
+    let s = r.song.sections.len() - 1
+    let t = r.song.sections[s].tracks.len() - 1
+    let index = r.song.sections[s].tracks[t].instrument
+    let kind = INSTRUMENTS[index].kind
+    let name = INSTRUMENTS[index].name.clone()
+    let steps = r.song.sections[s].tracks[t].steps.clone()
+    let end = r.text.trim_end().len()
+    let at = from
+    while at < end {
+        let c = r.text.byte(at)
+        if c == '|' {
+            r.barred = true
+            if r.bar % per_bar != 0 {
+                fault(mut r, at, "this bar has ${plural(r.bar, "step")}, expected $per_bar")
+                r.broken = true
+                return
+            }
+            r.bar = 0
+        } else if is_step(kind, c) {
+            if c == '~' && (steps.len() == 0 || steps.byte(steps.len() - 1) == '.') {
+                fault(mut r, at, "~ holds the note before it, and there is none here")
+                r.broken = true
+                return
+            }
+            steps.push(r.text[at..at + 1])
+            r.bar += 1
+        } else if !is_space(c) {
+            let shown = printable(r.text[at..at + std.text.decode_char(r.text, at).len])
+            fault(mut r, at, "'$shown' is not a step for $name, expected ${allowed(kind)}")
+            r.broken = true
+            return
+        }
+        at += 1
+    }
+    r.song.sections[s].tracks[t].steps = move steps
+    r.end_line = r.line
+    r.end_col = column(r.text, end)
+}
+
+/// Checks the finished track's length. Called once no `|` line can carry it on.
+priv fn close_track(mut r: Reader) {
+    if !r.in_track { return }
+    r.in_track = false
+    if r.broken { return }
+    let per_bar = r.song.steps_per_bar()
+    let section = r.song.sections[r.song.sections.len() - 1]
+    let bars = section.bars
+    let n = section.tracks[section.tracks.len() - 1].steps.len()
+    let text = if n == 0 {
+        "this track has no steps, expected a pattern such as x...x...x...x..."
+    } else if r.barred && r.bar % per_bar != 0 {
+        "this bar has ${plural(r.bar, "step")}, expected $per_bar"
+    } else if n % per_bar != 0 && per_bar % n != 0 {
+        "this pattern has ${plural(n, "step")}, expected $per_bar for each bar"
+    } else if bars > 0 && n > bars * per_bar {
+        "this pattern lasts ${plural(n / per_bar, "bar")}, but the section has only $bars"
+    } else if bars * per_bar % n != 0 {
+        "a pattern of ${plural(n / per_bar, "bar")} will not repeat evenly in ${plural(bars, "bar")}"
+    } else {
+        return
+    }
+    report(mut r, r.end_line, r.end_col, text)
+}
+
+/// The level after a track's name: `` is normal, `:3` is steady, `:2>7` moves over the section.
+priv fn level_range(text: str) -> Option<(u64, u64)> {
+    if text == "" { return .Some((5, 5)) }
+    let steady = text.len() == 2
+    if !steady && !(text.len() == 4 && text.byte(2) == '>') { return .None }
+    let from = text.byte(1)
+    let to = text.byte(text.len() - 1)
+    if text.byte(0) != ':' || from < '1' || from > '9' || to < '1' || to > '9' { return .None }
+    .Some(((from - '0').to_u64(), (to - '0').to_u64()))
+}
+
+/// The name in `bass-:4>6`: everything before the octave and the level.
+priv fn instrument_part(word: str) -> str {
+    for i in 1..word.len() {
+        if word.byte(i) == '+' || word.byte(i) == '-' || word.byte(i) == ':' { return word[..i].clone() }
+    }
+    word.clone()
+}
+
+/// A track: a name, `+` or `-` to move it by octaves, a level such as `:3`, then its steps.
+priv fn read_track(mut r: Reader, head: Word) {
+    r.in_track = true
+    // Until the name is understood, a line that carries this track on has nothing to join.
+    r.broken = true
+    r.barred = false
+    r.bar = 0
+    let text = head.text
+    let name = instrument_part(text)
+    let i = name.len()
+    let .Some(index) = instrument_named(name) else {
+        let hint = suggest(name, instrument_names())
+        let more = if hint == "" { ", expected one of: ${std.text.join(instrument_names(), " ")}" } else { ".$hint" }
+        fault(mut r, head.at, "there is no instrument called ${quote(name)}$more")
+        return
+    }
+    let track = Track { instrument: index }
+    let signs = i
+    while i < text.len() && (text.byte(i) == '+' || text.byte(i) == '-') {
+        track.octave += if text.byte(i) == '+' { 1 } else { -1 }
+        i += 1
+    }
+    if i > signs && INSTRUMENTS[index].kind is .Drum | .Effect {
+        fault(mut r, head.at + signs, "$name has no octave to move")
+        return
+    }
+    if i - signs > 2 {
+        fault(mut r, head.at + signs, "that is too far, expected at most two octaves up (++) or down (--)")
+        return
+    }
+    let .Some(level) = level_range(text[i..]) else {
+        fault(mut r, head.at + i, "${quote(text[i..])} is not a level, expected one such as :3, or :2>7 to move from 2 to 7 (1 is quiet, 9 is loud)")
+        return
+    }
+    let (from, to) = level
+    track.from = from
+    track.to = to
+    let s = r.song.sections.len() - 1
+    if r.song.sections[s].tracks.len() == MAX_TRACKS {
+        fault(mut r, head.at, "too many tracks in this section, expected at most $MAX_TRACKS")
+        return
+    }
+    r.song.sections[s].tracks.push(move track)
+    r.broken = false
+    read_steps(mut r, head.at + text.len())
+}
+
+priv fn read_line(mut r: Reader) {
+    let all = words(r.text, 0)
+    if all.len() == 0 { return }
+    let head = Word { text: all[0].text.clone(), at: all[0].at }
+    if head.text.byte(0) == '|' {
+        if r.in_track && !r.broken {
+            r.barred = true
+            read_steps(mut r, head.at)
+        } else if !r.in_track {
+            fault(mut r, head.at, "a line starting with | carries on the track above it, and there is none")
+        }
+        return
+    }
+    close_track(mut r)
+    let args: Vec<Word> = []
+    for i in 1..all.len() { args.push(Word { text: all[i].text.clone(), at: all[i].at }) }
+    let inside = r.song.sections.len() > 0
+    if head.text == "section" {
+        read_section(mut r, args)
+    } else if head.text == "play" {
+        if args.len() == 0 { fault(mut r, r.text.trim_end().len(), "play has no value, expected the names of sections in order") }
+        for a in args { r.turns.push(Turn { name: a.text.clone(), line: r.line, col: column(r.text, a.at) }) }
+    } else if is_setting(head.text) {
+        read_setting(mut r, head, args)
+    } else if head.text == "chords" && inside {
+        read_chords(mut r, head)
+    } else if inside {
+        read_track(mut r, head)
+    } else if instrument_named(instrument_part(head.text)) is .Some(_) || head.text == "chords" {
+        fault(mut r, head.at, "${head.text} belongs inside a section, expected a line such as this one first: section verse 8")
+    } else {
+        let known = [s.clone() for s in SETTINGS]
+        fault(mut r, head.at, "${quote(head.text)} is not a setting, expected one of: ${std.text.join(known, " ")}, or a section such as: section verse 8.${suggest(head.text, known)}")
+    }
+}
+
+/// Turns section names into the playing order, and keeps the song within its limits.
+priv fn arrange(mut r: Reader) {
+    if r.starts.len() == 0 {
+        report(mut r, std.num.max(r.line, 1), 1, "the song has no sections, expected at least one, such as: section verse 8")
+        return
+    }
+    let turns = if r.turns.len() > 0 { r.turns.clone() } else { r.starts.clone() }
+    if turns.len() > MAX_PLAYS {
+        report(mut r, turns[MAX_PLAYS].line, turns[MAX_PLAYS].col, "too many sections to play, expected at most $MAX_PLAYS")
+        return
+    }
+    let names = [s.name.clone() for s in r.starts]
+    let too_long = false
+    for t in turns {
+        let found: Option<u64> = .None
+        for i in 0..names.len() {
+            if names[i] == t.name { found = .Some(i) }
+        }
+        let .Some(index) = found else {
+            report(mut r, t.line, t.col, "there is no section called ${quote(t.name)}, expected one of: ${quote(std.text.join(names, " "))}.${suggest(t.name, names)}")
+            continue
+        }
+        r.song.play.push(index)
+        if !too_long && r.song.length_ns() > MAX_SECONDS * 1_000_000_000 {
+            too_long = true
+            report(mut r, t.line, t.col, "the song passes ${clock(MAX_SECONDS * 1_000_000_000)} here, which is as long as it may be")
+        }
+    }
+}
+
+/// `text` with every control character turned into a space, so that it is safe to print.
+pub fn printable(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c < 32 || (c >= 127 && c < 160) { out.push(" ") } else { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+pub fn parse(source: str) -> Song fails { Unreadable } {
+    let r = Reader {}
+    let lines = source.lines()
+    for i in 0..lines.len() {
+        // Some editors start a file with an invisible byte-order mark.
+        let line = if i == 0 && lines[0].starts_with("\u{FEFF}") { lines[0][3..].clone() } else { lines[i].clone() }
+        r.line = i + 1
+        r.text = uncomment(line)
+        read_line(mut r)
+    }
+    close_track(mut r)
+    arrange(mut r)
+    if r.faults.len() > 0 {
+        r.faults.sort_by { a, b => a.line.cmp(b.line).then(a.col.cmp(b.col)) }
+        fail Unreadable { faults: std.mem.take(mut r.faults) }
+    }
+    r.song
+}

@@ -1,0 +1,217 @@
+/// What a song is once it has been read: settings, sections, tracks, and where every step
+/// falls in time. No text and no sound here.
+namespace pulse
+
+pub const MIN_TEMPO: f64 = 40.0
+pub const MAX_TEMPO: f64 = 240.0
+pub const MAX_BARS: u64 = 64
+pub const MAX_TRACKS: u64 = 24
+pub const MAX_SECTIONS: u64 = 64
+pub const MAX_PLAYS: u64 = 256
+/// Longest song in seconds, ring-out included. A longer one would need hundreds of megabytes.
+pub const MAX_SECONDS: u64 = 360
+
+/// What the characters of a track mean.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// `x` hits, `X` accents, `o` ghosts.
+    Drum
+    /// `1` to `9`, then `a` to `f`: degrees counted from the root of the current chord.
+    Follow
+    /// The same degrees, counted from the key note.
+    Melody
+    /// `x` plays the whole current chord.
+    Chord
+    /// `x` starts it and `~` stretches it.
+    Effect
+}
+
+@derive(Copy, Eq, Show)
+pub enum Voice {
+    Kick
+    Snare
+    Clap
+    Rim
+    Hat
+    Open
+    Heart
+    Boom
+    Bass
+    Growl
+    Arp
+    Chip
+    Strings
+    Keys
+    Bell
+    Singer
+    Pad
+    Choir
+    Strum
+    Riser
+    Swell
+}
+
+pub struct Instrument {
+    pub name: str
+    pub voice: Voice
+    pub kind: Kind
+    /// MIDI note of the lowest place its first degree may sit; that note's octave is its home.
+    pub low: u8 = 0
+    /// Velocity at the normal level, set by measuring every instrument alone.
+    pub gain: f32
+}
+
+pub const INSTRUMENTS: [Instrument; 21] = [
+    Instrument { name: "kick", voice: .Kick, kind: .Drum, gain: 0.95 },
+    Instrument { name: "snare", voice: .Snare, kind: .Drum, gain: 0.70 },
+    Instrument { name: "clap", voice: .Clap, kind: .Drum, gain: 0.85 },
+    Instrument { name: "rim", voice: .Rim, kind: .Drum, gain: 0.42 },
+    Instrument { name: "hat", voice: .Hat, kind: .Drum, gain: 0.85 },
+    Instrument { name: "open", voice: .Open, kind: .Drum, gain: 0.65 },
+    Instrument { name: "heart", voice: .Heart, kind: .Drum, low: 28, gain: 0.38 },
+    Instrument { name: "boom", voice: .Boom, kind: .Drum, low: 28, gain: 0.42 },
+    Instrument { name: "bass", voice: .Bass, kind: .Follow, low: 28, gain: 0.42 },
+    Instrument { name: "growl", voice: .Growl, kind: .Follow, low: 28, gain: 0.24 },
+    Instrument { name: "arp", voice: .Arp, kind: .Follow, low: 55, gain: 0.21 },
+    Instrument { name: "chip", voice: .Chip, kind: .Melody, low: 57, gain: 0.28 },
+    Instrument { name: "string", voice: .Strings, kind: .Melody, low: 50, gain: 0.68 },
+    Instrument { name: "keys", voice: .Keys, kind: .Melody, low: 57, gain: 0.26 },
+    Instrument { name: "bell", voice: .Bell, kind: .Melody, low: 64, gain: 0.26 },
+    Instrument { name: "voice", voice: .Singer, kind: .Melody, low: 57, gain: 0.85 },
+    Instrument { name: "pad", voice: .Pad, kind: .Chord, low: 43, gain: 0.22 },
+    Instrument { name: "choir", voice: .Choir, kind: .Chord, low: 43, gain: 0.42 },
+    Instrument { name: "strum", voice: .Strum, kind: .Chord, low: 40, gain: 0.38 },
+    Instrument { name: "riser", voice: .Riser, kind: .Effect, gain: 0.21 },
+    Instrument { name: "swell", voice: .Swell, kind: .Effect, low: 50, gain: 0.36 },
+]
+
+/// A chord as its scale degree and the semitones of its notes above its root.
+@derive(Copy, Eq, Show)
+pub struct Chord {
+    pub degree: u64 = 1
+    pub third: u64
+    pub fifth: u64
+    pub seventh: Option<u64> = .None
+}
+
+/// What the letters after a chord's numeral ask for.
+@derive(Copy, Eq, Show)
+pub enum Shape { Triad, Seventh, Suspended }
+
+/// A chord and the step it starts on.
+@derive(Copy, Eq, Show)
+pub struct Change {
+    pub step: u64
+    pub chord: Chord
+}
+
+pub struct Track {
+    /// Index into `INSTRUMENTS`.
+    pub instrument: u64
+    pub octave: i64 = 0
+    /// Level at the start and end of the section, 1 to 9.
+    pub from: u64 = 5
+    pub to: u64 = 5
+    /// One character per step. Repeats to fill the section.
+    pub steps: str = ""
+}
+
+pub struct Section {
+    pub name: str
+    pub bars: u64
+    /// One turn of the progression, which repeats every `cycle` steps.
+    pub changes: Vec<Change> = []
+    pub cycle: u64 = 0
+    pub tracks: Vec<Track> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum Space { Dry, Room, Hall, Cathedral }
+
+pub struct Song {
+    pub title: str = "Untitled"
+    pub tempo: f64 = 100.0
+    pub key: audio.Key = audio.Key { root_pc: 0, scale: .Major }
+    pub key_name: str = "C major"
+    pub beats: u64 = 4
+    /// 50 is straight, 66 is a triplet shuffle.
+    pub swing: f32 = 50.0
+    pub space: Space = .Room
+    /// How far the kick ducks everything else, in decibels.
+    pub pump: f32 = 4.0
+    pub loudness: f32 = -16.0
+    pub seed: u64 = 1
+    pub sections: Vec<Section> = []
+    /// Sections by index, in the order they sound.
+    pub play: Vec<u64> = []
+}
+
+/// Semitones from the key note up to a degree. Degrees past 7 run into the next octave.
+pub fn offset(key: audio.Key, degree: u64) -> u64 {
+    (key.degree_midi(degree.to_i32(), 3) - key.degree_midi(1, 3)).to_u64()
+}
+
+/// The chord on `degree`: a major third when `bright`, a minor one otherwise. Fifths and sevenths
+/// come from the scale, except that a major chord always gets a clean fifth.
+pub fn Chord.on(key: audio.Key, degree: u64, bright: bool, shape: Shape) -> Chord {
+    let root = offset(key, degree)
+    let sus = shape is .Suspended
+    Chord {
+        degree
+        third: if sus { 5 } else if bright { 4 } else { 3 }
+        fifth: if bright || sus { 7 } else { offset(key, degree + 4) - root }
+        seventh: if shape is .Seventh { .Some(offset(key, degree + 6) - root) } else { .None }
+    }
+}
+
+/// Semitones from the chord's root up to a degree counted from it. 1, 3, 5 and 7 are chord notes;
+/// the degrees between them come from the key.
+pub fn Chord.offset(c: Chord, key: audio.Key, degree: u64) -> u64 {
+    let octaves = (degree - 1) / 7 * 12
+    let within = (degree - 1) % 7 + 1
+    let step = offset(key, c.degree + within - 1) - offset(key, c.degree)
+    octaves + if within == 3 { c.third } else if within == 5 { c.fifth } else if within == 7 { c.seventh ?? step } else { step }
+}
+
+/// The lowest MIDI note at or above `low` with pitch class `pc`.
+pub fn place(pc: u64, low: u64) -> u64 { low + (pc % 12 + 12 - low % 12) % 12 }
+
+pub fn root_pc(key: audio.Key, c: Chord) -> u64 { (key.root_pc.to_u64() + offset(key, c.degree)) % 12 }
+
+pub fn Song.steps_per_bar(s: Song) -> u64 { s.beats * 4 }
+
+/// Bars in the whole song, repeats included.
+pub fn Song.bars(s: Song) -> u64 {
+    let n: u64 = 0
+    for i in s.play { n += s.sections[i].bars }
+    n
+}
+
+pub fn Song.groove(s: Song) -> audio.Groove {
+    audio.Groove {
+        grid: audio.BeatGrid { bpm: s.tempo, beats_per_bar: s.beats.to_u32() }
+        swing_pct: s.swing
+        humanize_ms: 4.0
+        seed: s.seed
+    }
+}
+
+pub fn Song.music_ns(s: Song) -> u64 { s.bars() * s.steps_per_bar() * s.groove().grid.step_ns() }
+
+/// Time left after the last bar for the reverb to die away.
+pub fn Space.ring_ns(space: Space) -> u64 {
+    match space {
+        .Dry => 1_500_000_000
+        .Room => 2_500_000_000
+        .Hall => 4_000_000_000
+        .Cathedral => 6_000_000_000
+    }
+}
+
+pub fn Song.length_ns(s: Song) -> u64 { s.music_ns() + s.space.ring_ns() }
+
+/// "1:07", rounded to the nearest second.
+pub fn clock(ns: u64) -> str {
+    let s = (ns + 500_000_000) / 1_000_000_000
+    "${s / 60}:${s / 10 % 6}${s % 10}"
+}
