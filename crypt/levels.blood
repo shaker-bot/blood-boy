@@ -1,0 +1,124 @@
+/// The hand-made levels, and the drawing they are read from.
+namespace crypt
+
+/// The largest map, outer wall included, that fits an 80 x 24 terminal.
+pub const MAX_WIDTH: u64 = 11
+pub const MAX_HEIGHT: u64 = 9
+
+pub const HAND_MADE: u64 = 6
+
+pub struct BadMap { pub why: str }
+
+/// Hand-made level `n`, counting from 0.
+pub fn hand_made(n: u64) -> Level fails { BadMap } {
+    let (name, note, rows): (str, str, Vec<str>) = match n {
+        0 => ("The Locked Door", "Fetch the key, open the door, take the stairs.", [
+            "#########"
+            "#@..#..>#"
+            "#.#.#.#.#"
+            "#.#.D.#.#"
+            "#k#.#...#"
+            "#########"
+        ])
+        1 => ("Company", "The ghoul steps towards you every turn. It is not clever about corners.", [
+            "#########"
+            "#.......#"
+            "###.#>#.#"
+            "#.g.#.#.#"
+            "#...#.#D#"
+            "#.....#.#"
+            "###.###.#"
+            "#.@..k..#"
+            "#########"
+        ])
+        2 => ("Thin Ground", "Cracked slabs fall away behind you. Look before you step.", [
+            "#########"
+            "#@.:.:.k#"
+            "###:#:#.#"
+            "#k.:.:..#"
+            "#.#:#:###"
+            "#..:.:DD#"
+            "#######>#"
+            "#########"
+        ])
+        3 => ("The Long Watch", "The sentry walks its line whatever you do. Standing still is a move too.", [
+            "#########"
+            "#@#.#.#k#"
+            "#......w#"
+            "#.#.#.#.#"
+            "#D#######"
+            "#>......#"
+            "#########"
+        ])
+        4 => ("Bridge of Bones", "A ghoul walks straight into a pit. Its bones fill the hole.", [
+            "#########"
+            "#.#kD...#"
+            "#.#.###:#"
+            "#.:.#>.g#"
+            "###.#...#"
+            "#@..#...#"
+            "#########"
+        ])
+        _ => ("Two for Dinner", "Two ghouls, two holes, one way round.", [
+            "#########"
+            "#...:g.o#"
+            "#..g#...#"
+            "#...#...#"
+            "#:#D###.#"
+            "#..@#...#"
+            "#...#...#"
+            "#..k#>..#"
+            "#########"
+        ])
+    }
+    read_map(name, note, rows)?
+}
+
+/// Reads a level from a drawing:
+/// `#` wall, `.` floor, `@` hero, `>` exit, `k` key, `D` locked door, `o` pit, `:` cracked slab,
+/// `g` ghoul, and `e` `w` `n` `s` for a sentry that sets off in that direction.
+pub fn read_map(name: str, note: str, rows: Vec<str>) -> Level fails { BadMap } {
+    if rows.len() < 3 || rows[0].len() < 3 { fail BadMap { why: "too small" } }
+    let width = rows[0].len()
+    if width > MAX_WIDTH || rows.len() > MAX_HEIGHT { fail BadMap { why: "too big" } }
+    let l = Level { name: name.clone(), note: note.clone(), rows: rows.clone(), width: width.to_u8(), tiles: [], monsters: [], start: State {} }
+    let (keys, doors, pits, heroes, exits) = (0u8, 0u8, 0u8, 0u64, 0u64)
+    for y in 0..rows.len() {
+        if rows[y].len() != width { fail BadMap { why: "row $y has the wrong length" } }
+        for x in 0..width {
+            let square = l.tiles.len().to_u8()
+            let c = rows[y].byte(x)
+            let rim = x == 0 || y == 0 || x == width - 1 || y == rows.len() - 1
+            if rim && c != '#' { fail BadMap { why: "the outer wall has a gap in row $y" } }
+            let tile: Tile = .Floor
+            let monster: Option<(Monster, bool)> = .None
+            if c == '#' { tile = .Wall }
+            else if c == '>' { tile = .Exit; exits += 1 }
+            else if c == 'k' { tile = .Key(keys); keys += 1 }
+            else if c == 'D' { tile = .Door(doors); doors += 1 }
+            else if c == 'o' || c == ':' {
+                if pits >= 32 { fail BadMap { why: "too many pits" } }
+                tile = .Pit(pits)
+                if c == 'o' { l.start.pits_open |= bit32(pits) }
+                pits += 1
+            }
+            else if c == '@' { l.start.hero = square; heroes += 1 }
+            else if c == 'g' { monster = .Some((.Ghoul, false)) }
+            else if c == 'e' || c == 'w' { monster = .Some((.Sentry { sideways: true }, c == 'w')) }
+            else if c == 'n' || c == 's' { monster = .Some((.Sentry { sideways: false }, c == 'n')) }
+            else if c != '.' { fail BadMap { why: "row $y has a character that means nothing" } }
+            l.tiles.push(tile)
+            if monster is .Some((kind, back)) {
+                let i = l.monsters.len()
+                if i >= MONSTERS { fail BadMap { why: "too many monsters" } }
+                l.start.monsters[i] = square
+                let one: u8 = 1
+                if back { l.start.reversed |= one << i.to_u8() }
+                l.monsters.push(kind)
+            }
+        }
+    }
+    if heroes != 1 || exits != 1 { fail BadMap { why: "a level needs one hero and one exit" } }
+    if keys > 16 || doors > 16 { fail BadMap { why: "too many keys or doors" } }
+    l
+}
