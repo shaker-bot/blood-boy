@@ -1,0 +1,557 @@
+/// What the page does: draws the picture, sends strokes, follows the stream, plays the replay.
+namespace artery
+
+pub const SCRIPT_JS: str = r###""use strict";
+const config = JSON.parse(document.getElementById("config").textContent);
+const SIDE = config.side;
+const $ = id => document.getElementById(id);
+const still = matchMedia("(prefers-reduced-motion: reduce)");
+
+// ---- the picture ----
+
+// What the server last said, and on top of it the pixels painted here that it hasn't confirmed.
+const truth = new Uint8Array(SIDE * SIDE);
+const mine = new Map();
+let seen = 0;
+
+const shown = cell => mine.has(cell) ? mine.get(cell).colour : truth[cell];
+
+const rgba = config.palette.map(c => {
+  const n = parseInt(c.hex.slice(1), 16);
+  return new Uint32Array(new Uint8Array([n >> 16, n >> 8 & 255, n & 255, 255]).buffer)[0];
+});
+const sheet = Object.assign(document.createElement("canvas"), { width: SIDE, height: SIDE });
+const ink2d = sheet.getContext("2d");
+const image = ink2d.createImageData(SIDE, SIDE);
+const pixels = new Uint32Array(image.data.buffer);
+
+function show(cell) {
+  if (!film) pixels[cell] = rgba[shown(cell)];
+}
+function showAll() {
+  for (let cell = 0; cell < truth.length; cell++) show(cell);
+  redraw();
+}
+
+// ---- the connection ----
+
+let stream, key = null, heard = 0, wait = 250, retryTimer;
+
+function connect() {
+  clearTimeout(retryTimer);
+  stream?.close();
+  key = null;
+  heard = Date.now();
+  stream = new EventSource("/api/live");
+  stream.onerror = reconnect;
+  stream.addEventListener("hello", e => {
+    const hello = read(e);
+    const packed = atob(hello.picture);
+    for (let i = 0; i < packed.length; i++) {
+      truth[i * 2] = packed.charCodeAt(i) >> 4;
+      truth[i * 2 + 1] = packed.charCodeAt(i) & 15;
+    }
+    seen = hello.stroke;
+    key = hello.key;
+    wait = 250;
+    setInk(hello.ink);
+    setPeople(hello.people);
+    settle();
+    showAll();
+    send();
+  });
+  stream.addEventListener("paint", e => {
+    const stroke = read(e);
+    // A gap means a stroke got lost on the way. A new stream starts with the whole picture.
+    if (stroke.stroke !== seen + 1) return reconnect();
+    seen = stroke.stroke;
+    const theirs = stroke.cells.filter(cell => mine.get(cell)?.colour !== stroke.colour);
+    for (const cell of stroke.cells) truth[cell] = stroke.colour;
+    settle();
+    stroke.cells.forEach(show);
+    if (theirs.length) ring(theirs, stroke.colour);
+    redraw();
+  });
+  stream.addEventListener("people", e => setPeople(read(e).people));
+}
+
+function read(e) {
+  heard = Date.now();
+  return JSON.parse(e.data);
+}
+
+function reconnect() {
+  stream.close();
+  key = null;
+  $("people").textContent = "Reconnecting";
+  clearTimeout(retryTimer);
+  retryTimer = setTimeout(connect, wait * (0.5 + Math.random()));
+  wait = Math.min(wait * 2, 4000);
+}
+
+// The server speaks at least every pulse. Longer silence means the line is dead, however open it looks.
+setInterval(() => { if (key && Date.now() - heard > config.pulse_ms * 2.5) reconnect(); }, 1000);
+addEventListener("online", connect);
+
+function setPeople(n) {
+  $("people").textContent = n === 1 ? "Just you here" : `${n} people here`;
+}
+
+// ---- painting ----
+
+let colour = 6;
+let ink = config.ink, inkAt = performance.now();
+const queue = [];      // strokes not sent yet, oldest first
+const unsettled = [];  // strokes the server took, waiting to come back on the stream
+let sending = false;
+
+function inkLeft() {
+  return Math.min(config.ink, ink + (performance.now() - inkAt) / 1000 * config.ink_per_second);
+}
+// The server's count, less what is still queued here.
+function setInk(left) {
+  ink = Math.max(0, left - queue.reduce((n, s) => n + s.cells.length, 0));
+  inkAt = performance.now();
+}
+
+function paint(cells) {
+  for (const cell of cells) {
+    if (shown(cell) === colour) continue;
+    if (inkLeft() < 1) { say("Out of ink. It refills in a few seconds."); break; }
+    ink = inkLeft() - 1;
+    inkAt = performance.now();
+    let stroke = queue.at(-1);
+    if (!stroke || stroke.colour !== colour || stroke.cells.length === config.stroke_max) {
+      stroke = { colour, cells: [] };
+      queue.push(stroke);
+    }
+    stroke.cells.push(cell);
+    mine.set(cell, stroke);
+    show(cell);
+  }
+  redraw();
+  send();
+}
+
+// One stroke in flight at a time keeps them in order. What is painted meanwhile goes in the next.
+async function send() {
+  if (sending || !key || !queue.length) return;
+  sending = true;
+  const stroke = queue.shift();
+  const cells = stroke.cells.map(cell => [cell % SIDE, Math.floor(cell / SIDE)]);
+  let answer, receipt;
+  try {
+    answer = await fetch("/api/paint", {
+      method: "POST",
+      body: JSON.stringify({ key, colour: stroke.colour, cells }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (answer.ok) receipt = await answer.json();
+  } catch {}
+  sending = false;
+  if (receipt) {
+    stroke.number = receipt.stroke;
+    unsettled.push(stroke);
+    setInk(receipt.ink);
+    settle();
+    redraw();
+    send();
+  } else if (answer?.status === 429) {
+    queue.unshift(stroke);
+    setTimeout(send, 1000);
+  } else if (!answer || answer.ok || answer.status === 403) {
+    // Lost connection, or a key from before one. Painting the same pixels twice does no harm.
+    queue.unshift(stroke);
+    reconnect();
+  } else {
+    forget(stroke);
+    redraw();
+    say("The server couldn't save that, so it's undone.");
+    send();
+  }
+}
+
+function settle() {
+  while (unsettled.length && unsettled[0].number <= seen) forget(unsettled.shift());
+}
+function forget(stroke) {
+  for (const cell of stroke.cells) {
+    if (mine.get(cell) === stroke) mine.delete(cell);
+    show(cell);
+  }
+}
+
+// ---- the view ----
+
+const stage = $("stage");
+const paper = stage.getContext("2d", { alpha: false });
+const view = { x: 0, y: 0, zoom: 4 };  // CSS pixels: the canvas corner, and the size of one cell
+let width = 0, height = 0, ratio = 1, fitted = true;
+let spot = null;          // the cell under the brush
+let rings = [];
+let frame = 0;
+
+const cellSize = () => Math.max(1, Math.round(view.zoom * ratio)) / ratio;  // whole device pixels stay crisp
+const clamp = (n, lo, hi) => Math.min(Math.max(n, lo), hi);
+
+function fit() {
+  const low = (film ? $("player") : $("rack")).offsetHeight + 12;
+  const high = width > height * 1.35 ? 16 : 76;
+  view.zoom = Math.floor(Math.min(width - 6, height - low - high) / SIDE * ratio) / ratio;
+  view.zoom = Math.max(view.zoom, 1 / ratio);
+  view.x = (width - cellSize() * SIDE) / 2;
+  view.y = high + (height - low - high - cellSize() * SIDE) / 2;
+  fitted = true;
+  redraw();
+}
+function resize() {
+  ratio = devicePixelRatio || 1;
+  width = innerWidth;
+  height = innerHeight;
+  stage.width = Math.round(width * ratio);
+  stage.height = Math.round(height * ratio);
+  if (fitted) fit(); else slide(0, 0);
+}
+function slide(dx, dy) {
+  const size = cellSize() * SIDE;
+  view.x = clamp(view.x + dx, width / 2 - size, width / 2);
+  view.y = clamp(view.y + dy, height / 2 - size, height / 2);
+  fitted = false;
+  redraw();
+}
+function zoomBy(factor, x = width / 2, y = height / 2) {
+  const before = cellSize();
+  view.zoom = clamp(view.zoom * factor, 2, 48);
+  const scale = cellSize() / before;
+  view.x = x - (x - view.x) * scale;
+  view.y = y - (y - view.y) * scale;
+  slide(0, 0);
+}
+
+function cellAt(x, y) {
+  return { x: Math.floor((x - view.x) / cellSize()), y: Math.floor((y - view.y) / cellSize()) };
+}
+const inside = c => c && c.x >= 0 && c.y >= 0 && c.x < SIDE && c.y < SIDE;
+const indexOf = c => c.y * SIDE + c.x;
+
+function redraw() {
+  frame ||= requestAnimationFrame(draw);
+}
+function draw(now) {
+  frame = 0;
+  const s = cellSize() * ratio, x0 = Math.round(view.x * ratio), y0 = Math.round(view.y * ratio), size = s * SIDE;
+  ink2d.putImageData(image, 0, 0);
+  paper.fillStyle = "#4b0f1f";
+  paper.fillRect(0, 0, stage.width, stage.height);
+  paper.fillStyle = "#2c0711";
+  const edge = Math.max(2, Math.round(3 * ratio));
+  paper.fillRect(x0 - edge, y0 - edge, size + edge * 2, size + edge * 2);
+  paper.imageSmoothingEnabled = false;
+  paper.drawImage(sheet, x0, y0, size, size);
+
+  if (s >= 10 * ratio) {
+    paper.fillStyle = "rgb(27 24 38 / .1)";
+    for (let i = 1; i < SIDE; i++) {
+      paper.fillRect(x0 + i * s, y0, 1, size);
+      paper.fillRect(x0, y0 + i * s, size, 1);
+    }
+  }
+
+  rings = rings.filter(r => now - r.start < 700);
+  for (const r of rings) {
+    const t = clamp((now - r.start) / 700, 0, 1);
+    const grow = (1 - (1 - t) ** 3) * 14 * ratio;
+    paper.globalAlpha = 1 - t;
+    paper.lineWidth = 2 * ratio;
+    paper.strokeStyle = r.colour;
+    paper.strokeRect(x0 + r.x * s - grow, y0 + r.y * s - grow, r.w * s + grow * 2, r.h * s + grow * 2);
+  }
+  paper.globalAlpha = 1;
+
+  if (inside(spot) && !film) {
+    const x = x0 + spot.x * s, y = y0 + spot.y * s, w = Math.max(1, Math.round(1.5 * ratio));
+    paper.fillStyle = config.palette[colour].hex;
+    paper.fillRect(x, y, s, s);
+    paper.lineWidth = w;
+    paper.strokeStyle = "#fff";
+    paper.strokeRect(x - w * 1.5, y - w * 1.5, s + w * 3, s + w * 3);
+    paper.strokeStyle = "#1b1826";
+    paper.strokeRect(x - w / 2, y - w / 2, s + w, s + w);
+  }
+  if (rings.length) redraw();
+}
+
+// A ring shows where someone else just painted. A long drag gets a few, not one per stroke.
+function ring(cells, colour) {
+  if (still.matches || film || rings.some(r => performance.now() - r.start < 250)) return;
+  const xs = cells.map(c => c % SIDE), ys = cells.map(c => Math.floor(c / SIDE));
+  const x = Math.min(...xs), y = Math.min(...ys);
+  rings.push({
+    x, y, w: Math.max(...xs) - x + 1, h: Math.max(...ys) - y + 1,
+    colour: colour ? config.palette[colour].hex : "#626d80", start: performance.now(),
+  });
+}
+
+// ---- pointers ----
+
+const fingers = new Map();
+let act = null;    // "wait" (a finger is down, and may turn out to be a pinch), "paint", "move" or "done"
+let last = null;   // the last cell of the line being drawn
+let held = [];     // cells of a line that may turn out to be a pinch
+let holdTimer;
+let moveTool = false;
+
+function line(from, to) {
+  const cells = [];
+  const steps = Math.max(Math.abs(to.x - from.x), Math.abs(to.y - from.y), 1);
+  for (let i = 0; i <= steps; i++) {
+    const c = { x: Math.round(from.x + (to.x - from.x) * i / steps), y: Math.round(from.y + (to.y - from.y) * i / steps) };
+    if (inside(c)) cells.push(indexOf(c));
+  }
+  return cells;
+}
+function trace(e) {
+  const to = cellAt(e.clientX, e.clientY);
+  const cells = line(last ?? to, to);
+  last = to;
+  if (act === "wait") held.push(...cells); else paint(cells);
+}
+function commit() {
+  clearTimeout(holdTimer);
+  if (act !== "wait") return;
+  act = "paint";
+  paint(held);
+}
+
+stage.addEventListener("pointerdown", e => {
+  stage.setPointerCapture(e.pointerId);
+  fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  setSpot(cellAt(e.clientX, e.clientY));
+  if (film || fingers.size > 1 || moveTool || e.button > 0) {
+    clearTimeout(holdTimer);
+    act = "move";
+    return;
+  }
+  last = null;
+  held = [];
+  act = e.pointerType === "touch" ? "wait" : "paint";
+  trace(e);
+  if (act === "wait") holdTimer = setTimeout(commit, 110);
+});
+stage.addEventListener("pointermove", e => {
+  const before = fingers.get(e.pointerId);
+  setSpot(cellAt(e.clientX, e.clientY));
+  if (!before) return;
+  if (act === "move") {
+    const others = [...fingers].filter(([id]) => id !== e.pointerId);
+    if (others.length) {
+      const o = others[0][1];
+      const spread = p => Math.hypot(p.x - o.x, p.y - o.y) || 1;
+      const now = { x: e.clientX, y: e.clientY };
+      zoomBy(spread(now) / spread(before), (now.x + o.x) / 2, (now.y + o.y) / 2);
+      slide((now.x - before.x) / 2, (now.y - before.y) / 2);
+    } else {
+      slide(e.clientX - before.x, e.clientY - before.y);
+    }
+  } else if (act) {
+    for (const point of e.getCoalescedEvents?.() ?? []) trace(point);
+    trace(e);
+  }
+  fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+});
+function lift(e) {
+  if (!fingers.delete(e.pointerId)) return;
+  if (e.type === "pointerup") commit();
+  clearTimeout(holdTimer);
+  // After a pinch, the finger that stays down moves the canvas and never paints.
+  if (!fingers.size) act = null;
+  if (e.pointerType === "touch") setSpot(null);
+}
+stage.addEventListener("pointerup", lift);
+stage.addEventListener("pointercancel", lift);
+stage.addEventListener("pointerleave", () => { if (!fingers.size) setSpot(null); });
+stage.addEventListener("contextmenu", e => e.preventDefault());
+stage.addEventListener("wheel", e => {
+  e.preventDefault();
+  zoomBy(Math.exp(-clamp(e.deltaY * (e.deltaMode ? 30 : 1), -120, 120) * (e.ctrlKey ? 0.01 : 0.002)), e.clientX, e.clientY);
+}, { passive: false });
+
+function setSpot(cell) {
+  spot = inside(cell) ? cell : null;
+  $("spot").textContent = spot ? `${spot.x}, ${spot.y}` : "";
+  redraw();
+}
+
+// ---- keyboard ----
+
+const arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+
+stage.addEventListener("keydown", e => {
+  if (film) return;
+  const step = arrows[e.key];
+  if (step) {
+    const far = e.shiftKey ? 8 : 1;
+    const from = spot ?? { x: SIDE / 2, y: SIDE / 2 };
+    setSpot({ x: clamp(from.x + step[0] * far, 0, SIDE - 1), y: clamp(from.y + step[1] * far, 0, SIDE - 1) });
+    follow();
+    speak();
+  } else if ((e.key === "Enter" || e.key === " ") && spot) {
+    paint([indexOf(spot)]);
+    speak();
+  } else return;
+  e.preventDefault();
+});
+// Keeps the keyboard's brush on screen when zoomed in.
+function follow() {
+  const s = cellSize(), x = view.x + spot.x * s, y = view.y + spot.y * s;
+  const low = height - $("rack").offsetHeight - 24;
+  const dx = x < 24 ? 24 - x : x + s > width - 24 ? width - 24 - x - s : 0;
+  const dy = y < 80 ? 80 - y : y + s > low ? low - y - s : 0;
+  if ((dx || dy) && !fitted) slide(dx, dy);
+}
+const speak = () => { $("spoken").textContent = `${spot.x}, ${spot.y}, ${config.palette[shown(indexOf(spot))].name}`; };
+
+addEventListener("keydown", e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === "+" || e.key === "=") zoomBy(1.5);
+  else if (e.key === "-") zoomBy(1 / 1.5);
+  else if (e.key === "f") fit();
+  else if (e.key === "m") setMoveTool(!moveTool);
+  else if (e.key === "[" || e.key === "]") pick((colour + (e.key === "]" ? 1 : 15)) % 16);
+  else if (e.key === "Escape" && film) closeReplay();
+});
+
+// ---- the rack ----
+
+config.palette.forEach((c, i) => {
+  const label = document.createElement("label");
+  label.title = c.name;
+  label.innerHTML = `<input type="radio" name="colour" value="${i}" aria-label="${c.name}"><span class="vial"><i></i></span>`;
+  label.querySelector("i").style.setProperty("--colour", c.hex);
+  label.firstChild.addEventListener("change", () => pick(i));
+  $("vials").append(label);
+});
+function pick(i) {
+  colour = i;
+  $("vials").querySelectorAll("input")[i].checked = true;
+  $("name").textContent = config.palette[i].name;
+  redraw();
+}
+setInterval(() => {
+  const left = Math.floor(inkLeft());
+  $("ink").textContent = `${left} ink`;
+  $("vials").style.setProperty("--ink", left / config.ink);
+}, 100);
+
+function setMoveTool(on) {
+  moveTool = on;
+  $("move").setAttribute("aria-pressed", on);
+  stage.classList.toggle("moving", on);
+}
+$("move").onclick = () => setMoveTool(!moveTool);
+$("in").onclick = () => zoomBy(1.5);
+$("out").onclick = () => zoomBy(1 / 1.5);
+$("fit").onclick = fit;
+
+let noticeTimer;
+function say(text, ms = 3500) {
+  $("notice").textContent = text;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => { $("notice").textContent = ""; }, ms);
+}
+
+// ---- replay ----
+
+let film = null;  // { cells, colours, times, at, playing, speed } while the replay is open
+let rollFrame = 0;
+
+async function openReplay() {
+  $("replay-open").disabled = true;
+  const reel = { cells: [], colours: [], times: [], at: 0, playing: true };
+  try {
+    for (let after = 0, bytes; ;) {
+      const answer = await fetch(`/api/history/${after}`);
+      if (!answer.ok) throw answer.status;
+      bytes = new DataView(await answer.arrayBuffer());
+      if (!bytes.byteLength) break;
+      for (let i = 0; i < bytes.byteLength;) {
+        after = bytes.getUint32(i, true);
+        const time = bytes.getUint32(i + 4, true), paint = bytes.getUint8(i + 8), count = bytes.getUint8(i + 9);
+        i += 10;
+        for (let n = 0; n < count; n++, i += 2) {
+          reel.cells.push(bytes.getUint16(i, true));
+          reel.colours.push(paint);
+          reel.times.push(time);
+        }
+      }
+    }
+  } catch {
+    return say("Couldn't load the replay. Try again in a moment.");
+  } finally {
+    $("replay-open").disabled = false;
+  }
+  if (!reel.cells.length) return say("Nothing to replay yet. Paint something first.");
+  film = reel;
+  say("");
+  // Pixels a second, so that any painting takes between 5 and 20 seconds.
+  film.speed = film.cells.length / clamp(film.cells.length / 200, 5, 20);
+  $("scrub").max = film.cells.length;
+  $("rack").hidden = $("replay-open").hidden = true;
+  $("player").hidden = false;
+  if (fitted) fit();
+  seek(0);
+  $("play").focus();
+  play(true);
+}
+function closeReplay() {
+  film = null;
+  $("rack").hidden = $("replay-open").hidden = false;
+  $("player").hidden = true;
+  if (fitted) fit();
+  showAll();
+}
+function seek(to) {
+  to = clamp(to, 0, film.cells.length);
+  const from = to < film.at ? 0 : Math.floor(film.at);
+  if (to < film.at || !film.at) pixels.fill(rgba[0]);
+  for (let i = from; i < Math.floor(to); i++) pixels[film.cells[i]] = rgba[film.colours[i]];
+  film.at = to;
+  const n = Math.floor(to), total = film.cells.length;
+  $("scrub").value = n;
+  $("scrub").style.setProperty("--done", `${n / total * 100}%`);
+  $("count").textContent = `${n.toLocaleString()} of ${total.toLocaleString()} pixels`;
+  $("when").textContent = new Date(film.times[Math.max(0, n - 1)] * 1000)
+    .toLocaleString([], { day: "numeric", month: "short", hour: "numeric", minute: "2-digit", second: "2-digit" });
+  redraw();
+}
+function play(on) {
+  if (on && film.at >= film.cells.length) seek(0);
+  film.playing = on;
+  $("play").setAttribute("aria-label", on ? "Pause" : "Play");
+  $("play-shape").setAttribute("d", on ? "M3 2h4v12H3zM9 2h4v12H9z" : "M4 1.5v13l10-6.5z");
+  cancelAnimationFrame(rollFrame);
+  let before = performance.now();
+  const roll = now => {
+    if (!film?.playing) return;
+    seek(film.at + Math.max(0, now - before) / 1000 * film.speed);
+    before = now;
+    if (film.at >= film.cells.length) play(false); else rollFrame = requestAnimationFrame(roll);
+  };
+  if (on) rollFrame = requestAnimationFrame(roll);
+}
+$("replay-open").onclick = openReplay;
+$("replay-close").onclick = closeReplay;
+$("play").onclick = () => play(!film.playing);
+$("scrub").oninput = e => { play(false); seek(+e.target.value); };
+
+// ---- begin ----
+
+pick(colour);
+resize();
+addEventListener("resize", resize);
+showAll();
+connect();
+say(matchMedia("(pointer: coarse)").matches
+  ? "Draw with one finger, move with two. Everyone here sees it."
+  : "Drag to paint. Everyone here sees it.", 6000);
+"###

@@ -1,5 +1,55 @@
+/// artery: one picture, painted by everyone who has the page open.
 namespace artery
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("todo\n")?
+@derive(cli.Command)
+priv struct Options {
+    @cli.Command(last_wins: true, default: "7070", value_name: "PORT", help: "port to listen on, or 0 for any free one")
+    port: u16
+    @cli.Command(last_wins: true, default: "artery.db", value_name: "FILE", help: "SQLite file that keeps the picture")
+    db: str
+    @cli.Command(help: "let other machines connect, not just this one")
+    open: bool
+}
+
+/// Open pages at once. Each one holds a connection, and most systems allow a process 1024.
+const MAX_CONNECTIONS: u64 = 900
+
+priv fn serve(options: Options)
+    needs { std.sys.Host }
+    fails { std.sys.IoError, sql.Error }
+{
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    provide {
+        sql.sqlite.Open(options.db, .{}), http.SseHub.Memory(.{}), http.WorkerLane.None, http.PipeLane.None
+        Gallery, HeadCount
+    } {
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig {
+            addr: if options.open { http.ANY_ADDR } else { http.LOOPBACK }
+            port: options.port
+            config: http.Config { max_body: 4096, idle_ms: 30_000 }
+            max_conns: MAX_CONNECTIONS
+            tick_ms: .Some(200)
+            drain_ms: 500
+        })?
+        defer handle.release()
+        let reach = if options.open { "anyone who can reach this machine" } else { "this machine only" }
+        std.sys.Stdio.write_out("artery: http://127.0.0.1:${handle.port()} ($reach), picture kept in ${options.db}\n") ?? ()
+        server.run_on_signals(signals) catch {
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+            _ => fail std.sys.io(.Invalid, "the route table")
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let options: Options = try { cli.try_parse_env_as<Options>("artery", "")? } catch { bad => return cli.report(bad) }
+    try {
+        serve(options)?
+        return 0
+    } catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("artery: ${path}: $kind")
+        e => std.sys.Stdio.eprintln("artery: could not use ${options.db}: $e")
+    }
+    1
 }
