@@ -41,6 +41,10 @@ pub fn main() -> u8 {
             { mut s, move msg => update(mut s, msg) },
             { mut s, ev, _ => if key(ev) is .Some(msg) { update(mut s, msg) } else { .None } },
         )
-        if status == 0 { 0 } else { 1 }
+        if status != 0 {
+            std.sys.Stdio.eprintln("vitals needs an interactive terminal")
+            return 1
+        }
+        0
     }
 }
