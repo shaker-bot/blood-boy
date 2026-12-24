@@ -72,6 +72,7 @@ button[aria-pressed="true"] { background: var(--text); color: var(--deep); }
   position: fixed;
   left: 50%;
   bottom: calc(140px + env(safe-area-inset-bottom));
+  width: max-content;
   max-width: calc(100vw - 32px);
   padding: 9px 16px;
   border-radius: 4px;
@@ -153,12 +154,23 @@ button[aria-pressed="true"] { background: var(--text); color: var(--deep); }
   h1 svg { width: 87px; }
   nav { top: calc(10px + env(safe-area-inset-top)); right: calc(10px + env(safe-area-inset-right)); gap: 2px; }
   #move, #in, #out, #fit { min-width: 40px; }
-  #notice { bottom: calc(176px + env(safe-area-inset-bottom)); width: max-content; }
+  #notice { bottom: calc(176px + env(safe-area-inset-bottom)); }
   #vials { grid-template-columns: repeat(8, 1fr); }
   #vials::before { box-shadow: 0 54px var(--deep); inset-block-start: 16px; }
   #vials label { height: 54px; }
   .vial { width: 32px; height: 46px; }
   #vials input:checked + .vial { transform: translate(-50%, -5px); }
+}
+/* Narrow phones pinch instead. */
+@media (max-width: 359px) { #in, #out { display: none; } }
+/* A phone on its side: the canvas needs the height more than the rack does. */
+@media (max-height: 480px) and (min-width: 641px) {
+  .label { margin-bottom: 14px; }
+  #vials label { height: 44px; }
+  #vials::before { top: 14px; }
+  .vial { height: 42px; }
+  #rack, #player { padding-top: 6px; padding-bottom: calc(8px + env(safe-area-inset-bottom)); }
+  #notice { bottom: calc(96px + env(safe-area-inset-bottom)); }
 }
 @media (prefers-reduced-motion: reduce) {
   .vial, .vial i, #notice { transition: none; }

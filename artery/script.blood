@@ -295,7 +295,7 @@ function ring(cells, colour) {
 // ---- pointers ----
 
 const fingers = new Map();
-let act = null;    // "wait" (a finger is down, and may turn out to be a pinch), "paint", "move" or "done"
+let act = null;    // "wait" (a finger is down, and may turn out to be a pinch), "paint" or "move"
 let last = null;   // the last cell of the line being drawn
 let held = [];     // cells of a line that may turn out to be a pinch
 let holdTimer;
