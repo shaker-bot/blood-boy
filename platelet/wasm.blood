@@ -1,0 +1,45 @@
+/// What the page may call. The page owns the memory: it lends the cells and the pixels to each
+/// call, and WebAssembly passes every slice as an address and a length. No `unsafe` anywhere.
+namespace platelet
+
+/// Fills the world with scene number `scene`, or empties it if there is no such scene.
+@export("platelet_scene")
+pub fn page_scene(mut cells: [Cell], width: u32, scene: u32, seed: u32) {
+    if width < 3 { return }
+    let w = width.to_u64()
+    clear(mut cells, w)
+    if scene.to_u64() >= SCENES.len() { return }
+    let made = build(SCENES[scene.to_u64()], w, cells.len() / w, seed)
+    for i in 0..made.len() { cells[i] = made[i] }
+}
+
+@export("platelet_step")
+pub fn page_step(mut cells: [Cell], width: u32, seed: u32, tick: u32) {
+    step(mut cells, width.to_u64(), seed, tick)
+}
+
+@export("platelet_paint")
+pub fn page_paint(
+    mut cells: [Cell], width: u32, x0: i32, y0: i32, x1: i32, y1: i32, radius: u32, kind: u32, seed: u32,
+) {
+    if paintable(kind) is .Some(k) {
+        let rng = Rng.at(seed, kind)
+        paint(mut cells, width.to_u64(), Stroke { x0, y0, x1, y1, radius }, k, mut rng)
+    }
+}
+
+@export("platelet_flip")
+pub fn page_flip(mut cells: [Cell]) { flip(mut cells) }
+
+@export("platelet_render")
+pub fn page_render(cells: [Cell], width: u32, mut pixels: [u32], tick: u32) {
+    render(cells, width.to_u64(), mut pixels, tick)
+}
+
+@export("platelet_glow")
+pub fn page_glow(cells: [Cell], width: u32, mut pixels: [u32]) { glow(cells, width.to_u64(), mut pixels) }
+
+@export("platelet_count")
+pub fn page_count(cells: [Cell], kind: u32) -> u32 {
+    if paintable(kind) is .Some(k) { count(cells, k).to_u32() } else { 0 }
+}

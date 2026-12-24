@@ -1,0 +1,30 @@
+/// A small, fast random number generator. The same seed always gives the same world.
+namespace platelet
+
+@derive(Copy)
+pub struct Rng { priv state: u32 }
+
+/// A fresh stream for this tick, so the world needs no memory besides its cells.
+@overflow(wrap)
+pub fn Rng.at(seed: u32, tick: u32) -> Rng {
+    let h = seed * 0x9e37_79b1 + tick * 0x85eb_ca77 + 0xc2b2_ae3d
+    h = (h ^ (h >> 15)) * 0x2c1b_3c6d
+    h = (h ^ (h >> 12)) * 0x297a_2d39
+    h = h ^ (h >> 15)
+    // Zero is the one state that never leaves itself.
+    Rng { state: if h == 0 { 1 } else { h } }
+}
+
+@inline
+pub fn Rng.next(mut r: Rng) -> u32 {
+    let s = r.state
+    s ^= s << 13
+    s ^= s >> 17
+    s ^= s << 5
+    r.state = s
+    s
+}
+
+/// True about once in `n` calls.
+@inline
+pub fn Rng.one_in(mut r: Rng, n: u32) -> bool { r.next() % n == 0 }

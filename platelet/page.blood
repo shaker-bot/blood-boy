@@ -1,0 +1,86 @@
+/// The words on the page, kept beside the materials they describe, and the code that puts the
+/// page, its style, its script and the simulation together in one file.
+namespace platelet
+
+struct Label {
+    name: str
+    /// One line about what it does, shown when it is picked.
+    note: str
+    /// Keyboard key. The rest are not offered until they turn up in the world.
+    key: str = ""
+    /// How to make one, for materials that have to be found.
+    hint: str = ""
+}
+
+priv fn label(k: Kind) -> Label {
+    match k {
+        .Air => Label { name: "Erase", key: "e", note: "Rubs out anything. Try the foot of a glass letter." }
+        .Sand => Label { name: "Sand", key: "1", note: "Piles up. Melts." }
+        .Water => Label { name: "Water", key: "2", note: "Puts out fires and feeds plants." }
+        .Stone => Label { name: "Stone", key: "3", note: "Stays where you put it." }
+        .Wood => Label { name: "Wood", key: "4", note: "Builds things. Burns them down." }
+        .Fire => Label { name: "Fire", key: "5", note: "Wants something to eat." }
+        .Oil => Label { name: "Oil", key: "6", note: "Floats on water. Keep it away from sparks." }
+        .Plant => Label { name: "Plant", key: "7", note: "Grows when it is watered. It is not picky about with what." }
+        .Lava => Label { name: "Lava", key: "8", note: "Slow, heavy and hot. Do not add water. Do add water." }
+        .Acid => Label { name: "Acid", key: "9", note: "Eats nearly everything. One thing holds it." }
+        .Blood => Label { name: "Blood", key: "0", note: "Runs thick, and clots where it meets the air." }
+        .Smoke => Label { name: "Smoke", note: "Drifts up and fades.", hint: "Not found yet. Something has to burn first." }
+        .Steam => Label { name: "Steam", note: "Rises, cools and rains back down.", hint: "Not found yet. What does hot do to wet?" }
+        .Glass => Label { name: "Glass", note: "Sand that met lava. Holds acid.", hint: "Not found yet. Melt some sand." }
+        .Scab => Label { name: "Scab", note: "A solid crust. Soak it and it bleeds again.", hint: "Not found yet. Leave blood in the open." }
+        .Ash => Label { name: "Ash", note: "What is left of wood. Light enough to float.", hint: "Not found yet. Let some wood burn right down." }
+        .Ember | .Wall => Label { name: "", note: "" }
+    }
+}
+
+/// One test tube for every material a person can paint with.
+priv fn tubes() -> str {
+    let out = ""
+    for code in 0..16u32 {
+        let of = label(paintable(code) ?? .Wall)
+        out.push("<button class=\"tube\" data-kind=\"$code\" data-name=\"${of.name}\" data-note=\"${of.note}\"")
+        if of.hint.is_empty() { out.push(" data-key=\"${of.key}\"") } else { out.push(" data-hint=\"${of.hint}\"") }
+        out.push("><canvas></canvas><span></span>")
+        if !of.key.is_empty() { out.push("<kbd>${of.key}</kbd>") }
+        out.push("</button>\n")
+    }
+    out
+}
+
+priv fn scenes() -> str {
+    let out = ""
+    for i in 0..SCENES.len() {
+        let (name, note) = match SCENES[i] {
+            .Leak => ("Leak", "Paint something. Or rub out the foot of a letter.")
+            .Hourglass => ("Hourglass", "When it runs out, turn it over with Flip.")
+            .Volcano => ("Volcano", "The lava is on its way to the sea.")
+            .Cabin => ("Cabin fire", "There is a water tank on the roof, and its floor is wood.")
+            .Garden => ("Garden", "Water on the left, blood on the right. Plants take either.")
+        }
+        out.push("<button data-note=\"$note\">$name</button>\n")
+    }
+    out
+}
+
+/// The name, drawn from the same letters as the first scene.
+priv fn wordmark() -> str {
+    let path = ""
+    for y in 0..WORD.len() {
+        for x in 0..WORD[y].len() {
+            if WORD[y].byte(x) == '#' { path.push("M$x ${y}h1v1h-1z") }
+        }
+    }
+    "<svg viewBox=\"0 0 41 9\" shape-rendering=\"crispEdges\" aria-hidden=\"true\"><path d=\"$path\"/></svg>"
+}
+
+/// Fills in the blanks of `page`. The result needs no other file and no network.
+pub fn assemble(page: str, style: str, script: str, wasm: [u8]) -> str {
+    page
+        .replace("{{style}}", style)
+        .replace("{{script}}", script)
+        .replace("{{word}}", wordmark())
+        .replace("{{scenes}}", scenes())
+        .replace("{{tubes}}", tubes())
+        .replace("{{wasm}}", std.enc.base64_str(wasm, .Standard))
+}
