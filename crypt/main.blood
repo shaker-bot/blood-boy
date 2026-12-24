@@ -1,5 +1,79 @@
+/// crypt: a dungeon crawler whose every floor is proved winnable before you may enter it.
 namespace crypt
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("todo\n")?
+const FRAME_MS: u64 = 40
+
+priv fn letter(a: Action) -> str {
+    match a { .North => "N", .East => "E", .South => "S", .West => "W", .Wait => "." }
+}
+
+/// One level, its proof and its shortest way out, as plain text.
+pub fn describe(title: str, l: Level) -> str {
+    let proof = prove(l, l.start)
+    let out = "== $title: ${l.name}\n"
+    for row in l.rows { out.push("$row\n") }
+    match proof.answer {
+        .WayOut(path) => {
+            out.push("way out in ${path.len()} moves: ")
+            for a in path { out.push(letter(a)) }
+        }
+        .NoWayOut => out.push("no way out")
+        .NotProved => out.push("not proved")
+    }
+    out.push("\n${proof.positions} positions checked\n\n")
+    out
+}
+
+/// Prints the proof of every hand-made level, then of `count` dug floors.
+priv fn print_proofs(seed: u64, count: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for floor in 1..=HAND_MADE + count {
+        let level = if floor <= HAND_MADE { hand_made(floor - 1) ?? continue } else { dig_floor(seed, floor) }
+        std.sys.Stdio.write_out(describe("floor $floor", level))?
+    }
+}
+
+/// Returns false when there is no terminal to play in.
+priv fn play(seed: u64) -> bool needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let config = tui.RunConfig { title: "crypt", tick_ms: FRAME_MS, mouse: false }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(4)
+    defer std.sync.Channel.release(inbox)
+
+    let game = Game.new(seed) ?? return false
+    let status = tui.run(
+        mut rt, mut game, config, wake, inbox,
+        { mut g, mut v =>
+            g.tick(v.now())
+            draw(g, mut v)
+        },
+        { mut g, move msg => if g.apply(msg) { .Redraw } else { .Quit } },
+        { mut g, ev, _ => if key(ev) is .Some(msg) { if g.apply(msg) { .Redraw } else { .Quit } } else { .None } },
+    )
+    status == 0
+}
+
+const USAGE: str = "usage: crypt [SEED]         play; the same seed digs the same dungeons
+       crypt prove [SEED]   print every hand-made floor and 30 dug ones, with their proofs
+"
+
+priv fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        let args = std.os.args()
+        let proving = args.len() > 0 && args[0] == "prove"
+        if proving { let _ = args.remove(0) ?? "" }
+        if args.len() > 1 { return refuse(USAGE) }
+        // Without a seed, the clock picks one.
+        let seed = std.sys.Clock.now() / 1_000_000 % 100_000
+        if args.len() == 1 { seed = std.num.parse_u64(args[0]) ?? return refuse(USAGE) }
+        if !proving { return if play(seed) { 0 } else { refuse("crypt could not use this terminal") } }
+        try { print_proofs(seed, 30)? } catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
 }

@@ -1,0 +1,150 @@
+/// Endless floors. The digger draws random dungeons, has each one proved, throws away those with
+/// no way out and those that are too easy, and keeps the hardest. The same seed and floor always
+/// give the same dungeon.
+namespace crypt
+
+/// Digging one floor is split into this many batches, so the screen can show it happening.
+pub const BATCHES: u64 = 24
+/// Fewest moves a dug floor may need.
+pub const EASY: u64 = 14
+
+const FIRST: [str; 12] = ["Weeping", "Hollow", "Sunken", "Ashen", "Silent", "Crooked", "Forgotten", "Gnawed", "Frozen", "Nameless", "Patient", "Drowned"]
+const SECOND: [str; 12] = ["Vault", "Ossuary", "Gallery", "Stair", "Chapel", "Cistern", "Nave", "Barrow", "Cloister", "Pantry", "Archive", "Garden"]
+
+@derive(Copy, Eq, Show)
+pub enum Verdict { NoWayOut, NotProved, TooEasy, Proved }
+
+/// A dungeon that has been judged.
+pub struct Candidate {
+    pub level: Level
+    pub verdict: Verdict
+}
+
+pub struct Digger {
+    priv rng: std.rand.Rng
+    pub floor: u64
+    pub drawn: u64 = 0
+    pub no_way_out: u64 = 0
+    pub not_proved: u64 = 0
+    pub too_easy: u64 = 0
+    /// The hardest dungeon so far, and the length of its shortest way out.
+    pub best: Option<Level> = .None
+    pub best_par: u64 = 0
+}
+
+pub fn Digger.new(seed: u64, floor: u64) -> Digger {
+    Digger { rng: std.rand.seeded(std.rand.splitmix_mix(seed) ^ floor), floor }
+}
+
+/// Dungeons drawn per batch. Deeper floors are the hardest of more dungeons.
+pub fn Digger.batch(d: Digger) -> u64 { std.num.clamp(d.floor / 2, 1, 10) }
+
+/// It keeps going past the last batch only if nothing was good enough yet.
+pub fn Digger.is_done(d: Digger) -> bool { d.drawn >= BATCHES * d.batch() && d.best.is_some() }
+
+/// Draws one batch and has each dungeon judged. Returns the last one, to show.
+pub fn Digger.dig_batch(mut d: Digger) -> Candidate {
+    for _ in 1..d.batch() { let _ = d.dig() }
+    d.dig()
+}
+
+priv fn Digger.dig(mut d: Digger) -> Candidate {
+    let level = draw_level(mut d.rng, d.floor)
+    let verdict = judge(level)
+    d.drawn += 1
+    match verdict.0 {
+        .NoWayOut => d.no_way_out += 1
+        .NotProved => d.not_proved += 1
+        .TooEasy => d.too_easy += 1
+        .Proved => if verdict.1 > d.best_par {
+            d.best_par = verdict.1
+            d.best = .Some(level.clone())
+        }
+    }
+    Candidate { level, verdict: verdict.0 }
+}
+
+/// A floor is worth playing when its shortest way out is long and makes the hero open a door or
+/// drop a ghoul into a pit.
+priv fn judge(l: Level) -> (Verdict, u64) {
+    match prove(l, l.start).answer {
+        .NoWayOut => (.NoWayOut, 0)
+        .NotProved => (.NotProved, 0)
+        .WayOut(path) => {
+            let s = l.start
+            for a in path { s = step(l, s, a) ?? s }
+            let dull = s.doors_opened == 0 && s.pits_filled == 0
+            if path.len() < EASY || dull { (.TooEasy, 0) } else { (.Proved, path.len()) }
+        }
+    }
+}
+
+/// Walls go on even rows and columns and gaps on odd ones, so a wall never plugs an older gap.
+priv fn divide(mut map: Vec<Vec<u8>>, mut r: std.rand.Rng, x0: u64, y0: u64, x1: u64, y1: u64) {
+    let (w, h) = (x1 - x0, y1 - y0)
+    if w < 3 && h < 3 || w * h <= 9 && r.below(3) > 0 { return }
+    let upright = if w == h { r.below(2) == 0 } else { w > h }
+    let at = if upright { x0 + 1 + 2 * r.below(w / 2) } else { y0 + 1 + 2 * r.below(h / 2) }
+    let length = if upright { h } else { w }
+    for i in 0..length { if upright { map[y0 + i][at] = '#' } else { map[at][x0 + i] = '#' } }
+    for _ in 0..=r.below(2) {
+        let gap = 2 * r.below(length / 2 + 1)
+        let fill = b"DD::...."[r.below(8)]
+        if upright { map[y0 + gap][at] = fill } else { map[at][x0 + gap] = fill }
+    }
+    if upright {
+        divide(mut map, mut r, x0, y0, at, y1)
+        divide(mut map, mut r, at + 1, y0, x1, y1)
+    } else {
+        divide(mut map, mut r, x0, y0, x1, at)
+        divide(mut map, mut r, x0, at + 1, x1, y1)
+    }
+}
+
+/// Puts `c` on a random bare floor square.
+priv fn drop_on_floor(mut map: Vec<Vec<u8>>, mut r: std.rand.Rng, c: u8) {
+    for _ in 0..200u64 {
+        let y = r.below(map.len())
+        let x = r.below(map[y].len())
+        if map[y][x] == '.' {
+            map[y][x] = c
+            return
+        }
+    }
+}
+
+priv fn draw_level(mut r: std.rand.Rng, floor: u64) -> Level {
+    let (width, height) = [(9u64, 7u64), (11u64, 7u64), (9u64, 9u64), (11u64, 9u64), (11u64, 9u64), (11u64, 9u64)][r.below(6)]
+    let map: Vec<Vec<u8>> = []
+    for y in 0..height {
+        let row = Vec.filled<u8>(width, '.')
+        for x in 0..width { if x == 0 || y == 0 || x == width - 1 || y == height - 1 { row[x] = '#' } }
+        map.push(row)
+    }
+    divide(mut map, mut r, 1, 1, width - 1, height - 1)
+    let doors: u64 = 0
+    for row in map { for c in row { if c == 'D' { doors += 1 } } }
+    drop_on_floor(mut map, mut r, '@')
+    drop_on_floor(mut map, mut r, '>')
+    for _ in 0..doors { drop_on_floor(mut map, mut r, 'k') }
+    for _ in 0..r.below(3) { drop_on_floor(mut map, mut r, ':') }
+    for _ in 0..r.below(3) { drop_on_floor(mut map, mut r, 'o') }
+    let monsters = std.num.min(1 + r.below(2 + floor / 4), MONSTERS)
+    for _ in 0..monsters {
+        let kind = b"gggewns"[r.below(7)]
+        drop_on_floor(mut map, mut r, kind)
+    }
+
+    let rows = [std.text.from_utf8_slice(row) ?? "" for row in map]
+    let name = "The ${FIRST[r.below(12)]} ${SECOND[r.below(12)]}"
+    read_map(name, "", rows) ?? Level { name, note: "", rows: [], width: 0, tiles: [], monsters: [], start: State {} }
+}
+
+/// Digs a whole floor in one go.
+pub fn dig_floor(seed: u64, floor: u64) -> Level {
+    let d = Digger.new(seed, floor)
+    loop {
+        let last = d.dig_batch()
+        if d.is_done() { return d.best.clone() ?? last.level.clone() }
+    }
+}

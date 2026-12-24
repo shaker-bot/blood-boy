@@ -1,0 +1,342 @@
+namespace crypt
+
+/// Plays a line of moves written as in `crypt prove`. `.None` if the rules refuse one of them.
+priv fn walk(l: Level, moves: str) -> Option<State> {
+    let s = l.start
+    for i in 0..moves.len() {
+        let c = moves.byte(i)
+        let a: Action = if c == 'N' { .North } else if c == 'E' { .East } else if c == 'S' { .South } else if c == 'W' { .West } else { .Wait }
+        s = step(l, s, a)?
+    }
+    .Some(s)
+}
+
+priv fn map(rows: Vec<str>) -> Level fails { BadMap } { read_map("test", "", rows)? }
+
+/// What an independent solver, written from the rules in the README, found for floors 1 to 36
+/// with seed 42. It shares no code with this package.
+const SHORTEST: [u64; 36] = [
+    16, 16, 23, 27, 31, 38
+    24, 18, 48, 25, 28, 38, 37, 21, 56, 45, 33, 36, 28, 35, 32, 33, 53, 37, 49, 39, 44, 39, 46, 30, 34, 43, 82, 40, 46, 27
+]
+
+test "a door takes one key and stays open" {
+    let l = map(["######", "#k@DD#", "#...>#", "######"])?
+    assert walk(l, "E") is .None
+    let .Some(s) = walk(l, "WEE") else { assert false; return }
+    assert s.has_opened(0) && !s.has_opened(1) && s.keys_held() == 0
+    assert walk(l, "WEEE") is .None
+    assert walk(l, "WEEWE").is_some()
+}
+
+test "walls, pits and monsters are not for walking into" {
+    let l = map(["#####", "#o@g#", "#>#.#", "#####"])?
+    assert walk(l, "N") is .None
+    assert walk(l, "W") is .None
+    assert walk(l, "E") is .None
+}
+
+test "a cracked slab falls away behind the hero, once" {
+    let l = map(["######", "#@:.>#", "######"])?
+    let .Some(on) = walk(l, "E") else { assert false; return }
+    assert !on.has_pit(0)
+    let .Some(off) = walk(l, "EE") else { assert false; return }
+    assert off.has_pit(0)
+    assert step(l, off, .West) is .None
+    let .Some(waited) = walk(l, "E..") else { assert false; return }
+    assert !waited.has_pit(0)
+}
+
+test "a ghoul closes the longer distance first, sideways on a tie, and slides round one corner" {
+    let l = map(["######", "#g...#", "#....#", "#..@>#", "######"])?
+    let .Some(s) = walk(l, ".") else { assert false; return }
+    assert s.monsters[0] == 8
+    let l = map(["######", "#g#..#", "#...@#", "#...>#", "######"])?
+    let .Some(s) = walk(l, ".") else { assert false; return }
+    assert s.monsters[0] == 13
+    let l = map(["######", "#g#.@#", "#...>#", "######"])?
+    let .Some(s) = walk(l, "..") else { assert false; return }
+    assert s.monsters[0] == 7
+}
+
+test "a ghoul falls into a pit and its bones make solid ground" {
+    let l = map(["#######", "#@.o.g#", "#>#####", "#######"])?
+    let .Some(s) = walk(l, "..") else { assert false; return }
+    assert s.monsters[0] == GONE && !s.has_pit(0) && s.has_bones(0)
+    // Across the bones and back: they never crack.
+    let .Some(s) = walk(l, "..EEEWW") else { assert false; return }
+    assert !s.has_pit(0) && !s.caught
+}
+
+test "bones hold even where a cracked slab used to be" {
+    let l = map(["########", "#.:@..g#", "#>######", "########"])?
+    let .Some(s) = walk(l, "WW...") else { assert false; return }
+    assert s.has_bones(0)
+    let .Some(s) = walk(l, "WW...EEW") else { assert false; return }
+    assert s.has_bones(0) && !s.has_pit(0)
+}
+
+test "a sentry turns at walls and pits without losing a step, and never falls in" {
+    let l = map(["#######", "#o.e..#", "#@...>#", "#######"])?
+    let seen: Vec<u8> = []
+    let s = l.start
+    for _ in 0..7u64 { s = step(l, s, .Wait) ?? s; seen.push(s.monsters[0]) }
+    assert seen == [11, 12, 11, 10, 9, 10, 11]
+}
+
+test "a sentry with nowhere to go stands still" {
+    let l = map(["#####", "##e##", "#@.>#", "#####"])?
+    let .Some(s) = walk(l, "..") else { assert false; return }
+    assert s.monsters[0] == 7
+}
+
+test "being caught ends the game, and the stairs end it before anyone else moves" {
+    let l = map(["######", "#@.g>#", "######"])?
+    let .Some(s) = walk(l, ".") else { assert false; return }
+    let .Some(s) = step(l, s, .Wait) else { assert false; return }
+    assert s.caught
+    assert step(l, s, .Wait) is .None
+    let l = map(["#####", "#@>g#", "#####"])?
+    let .Some(s) = walk(l, "E") else { assert false; return }
+    assert l.escaped(s) && !s.caught
+    assert step(l, s, .West) is .None
+}
+
+test "two monsters never share a square" {
+    let l = map(["#######", "#@..gg#", "#.....#", "#....>#", "#######"])?
+    let .Some(s) = walk(l, "S") else { assert false; return }
+    assert s.monsters[0] != s.monsters[1]
+}
+
+test "broken maps are refused" {
+    let broken: Vec<Vec<str>> = [
+        ["#####", "#@.>#", "####"]
+        ["#####", "#@..#", "#####"]
+        ["#####", "#@@>#", "#####"]
+        ["#####", "#@.>.", "#####"]
+        ["#####", "#@?>#", "#####"]
+        ["############", "#@........>#", "############"]
+        ["########", "#@ggggg>#", "########"]
+    ]
+    for rows in broken { assert (try map(rows)).is_err() }
+}
+
+test "every hand-made floor and 30 dug ones match the independent solver, and each solution replays" {
+    for floor in 1..=36u64 {
+        let l = if floor <= HAND_MADE { hand_made(floor - 1)? } else { dig_floor(42, floor) }
+        let .WayOut(path) = prove(l, l.start).answer else { assert false; return }
+        assert path.len() == SHORTEST[floor - 1]
+        let s = l.start
+        for a in path {
+            assert !l.is_over(s)
+            let .Some(next) = step(l, s, a) else { assert false; return }
+            s = next
+        }
+        assert l.escaped(s)
+    }
+}
+
+test "a floor with no way out is rejected, with every position checked" {
+    // The only key is behind the only door.
+    let l = map(["#######", "#@.D.k#", "#..#.>#", "#######"])?
+    let p = prove(l, l.start)
+    assert p.answer is .NoWayOut
+    assert p.positions == 4
+    // The ghoul gets there first whatever the hero does.
+    let l = map(["#######", "#@...g#", "#####.#", "#####>#", "#######"])?
+    assert prove(l, l.start).answer is .NoWayOut
+}
+
+test "a search that hits its limit says nothing either way" {
+    let l = hand_made(5)?
+    let p = prove(l, l.start, 50)
+    assert p.answer is .NotProved
+    assert p.positions == 50
+    // Even when there really is no way out.
+    let l = map(["#######", "#@.D.k#", "#..#.>#", "#######"])?
+    assert prove(l, l.start, 3).answer is .NotProved
+}
+
+test "following the hints from any floor's start escapes in exactly the best number of moves" {
+    provide { std.sys.Clock.Fixed } {
+        for n in 0..HAND_MADE {
+            let g = Game.on(42, 1, hand_made(n)?)
+            let left = g.par()
+            while !g.escaped() {
+                assert g.now().proof.moves() == left
+                let _ = g.apply(.Hint)
+                let .Some(a) = g.hint() else { assert false; return }
+                let _ = g.apply(.Go(a))
+                assert g.hint() is .None
+                left -= 1
+            }
+            assert left == 0 && g.moves() == g.par()
+        }
+    }
+}
+
+test "a wasted move costs exactly what the checker says it does" {
+    provide { std.sys.Clock.Fixed } {
+        let g = Game.on(42, 1, hand_made(0)?)
+        let _ = g.apply(.Go(.East))
+        assert g.now().proof.moves() == g.par() + 1
+    }
+}
+
+test "a dead position is noticed at once, and undo brings the way out back" {
+    provide { std.sys.Clock.Fixed } {
+        let g = Game.on(42, 1, hand_made(2)?)
+        // Down through the first gap instead of along: the slab behind is gone.
+        for a in [Action.East, .East] { let _ = g.apply(.Go(a)) }
+        assert g.now().proof.answer is .WayOut(_)
+        let _ = g.apply(.Go(.South))
+        assert g.now().proof.answer is .NoWayOut
+        let _ = g.apply(.Hint)
+        assert g.hint() is .None && g.hints == 0
+        let _ = g.apply(.Undo)
+        assert g.now().proof.answer is .WayOut(_)
+        assert g.moves() == 2
+        let _ = g.apply(.Restart)
+        assert g.moves() == 0
+        let _ = g.apply(.Undo)
+        assert g.moves() == 0
+    }
+}
+
+test "a move the rules refuse is not counted" {
+    provide { std.sys.Clock.Fixed } {
+        let g = Game.new(1)?
+        let _ = g.apply(.Go(.North))
+        assert g.moves() == 0
+    }
+}
+
+test "enter only goes down after an escape, n always does" {
+    provide { std.sys.Clock.Fixed } {
+        let g = Game.new(1)?
+        let _ = g.apply(.Continue)
+        assert g.floor == 1
+        let _ = g.apply(.NextFloor)
+        assert g.floor == 2
+        let _ = g.apply(.FloorAbove)
+        let _ = g.apply(.FloorAbove)
+        assert g.floor == 1
+        assert !g.apply(.Quit)
+    }
+}
+
+test "the digger only offers floors that are proved, long enough, and use a door or a pit" {
+    for seed in 1..=5u64 {
+        for floor in 7..=12u64 {
+            let d = Digger.new(seed, floor)
+            while !d.is_done() { let _ = d.dig_batch() }
+            let .Some(l) = d.best.clone() else { assert false; return }
+            let .WayOut(path) = prove(l, l.start).answer else { assert false; return }
+            assert path.len() == d.best_par && path.len() >= EASY
+            let s = l.start
+            for a in path { s = step(l, s, a) ?? s }
+            assert s.doors_opened != 0 || s.pits_filled != 0
+            assert d.drawn >= BATCHES * d.batch()
+            assert d.no_way_out > 0
+        }
+    }
+}
+
+test "the floor dug on screen is the floor the seed names" {
+    provide { std.sys.Clock.Fixed } {
+        let g = Game.new(7)?
+        for _ in 0..HAND_MADE { let _ = g.apply(.NextFloor) }
+        assert g.floor == 7 && g.digger.is_some()
+        // Moving while the digger works does nothing.
+        let _ = g.apply(.Go(.East))
+        let ns: u64 = 1
+        while g.digger.is_some() { g.tick(ns); ns += 40_000_000 }
+        assert g.level.rows == dig_floor(7, 7).rows
+        assert g.par() >= EASY && g.moves() == 0
+        // About a second: 24 batches at one per frame, and the frame that starts the floor.
+        assert ns / 40_000_000 >= BATCHES
+    }
+}
+
+test "keys mean what the footer says" {
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let got: Vec<Msg> = []
+    for ev in app.feed_bytes(b"\x1b[A\x1b[B\x1b[C\x1b[D hurnb\rqz") { if key(ev) is .Some(m) { got.push(m) } }
+    assert got == [
+        Msg.Go(.North), Msg.Go(.South), Msg.Go(.East), Msg.Go(.West), Msg.Go(.Wait)
+        Msg.Hint, Msg.Undo, Msg.Restart, Msg.NextFloor, Msg.FloorAbove, Msg.Continue, Msg.Quit
+    ]
+}
+
+/// Draws the game at four sizes and checks that nothing overlaps or spills.
+priv fn check_screens(g: Game, wanted: Vec<str>) needs { std.test.Asserts } {
+    for size in [(80u16, 24u16), (90u16, 26u16), (100u16, 32u16), (180u16, 50u16)] {
+        let app = tui.TestApp.new<Msg>(size.0, size.1)
+        app.tick(5_000_000_000)
+        app.draw { mut v => draw(g, mut v) }
+        for text in wanted { assert app.contains(text) }
+        assert app.contains("quit")
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0
+    }
+}
+
+test "every hand-made floor fits an 80 x 24 terminal, from first move to escape" {
+    provide { std.sys.Clock.Fixed } {
+        for n in 0..HAND_MADE {
+            let g = Game.on(42, 1, hand_made(n)?)
+            check_screens(g, [g.level.name.clone(), "PROVED WINNABLE", "best ${g.par()}", "Still winnable"])
+            let _ = g.apply(.Hint)
+            check_screens(g, ["${g.par()} moves"])
+            while g.now().proof.moves() > 0 {
+                let _ = g.apply(.Hint)
+                let _ = g.apply(.Go(g.hint() ?? .Wait))
+            }
+            check_screens(g, ["ESCAPED in ${g.par()}", "enter"])
+        }
+    }
+}
+
+test "the screen says so when the hero is caught or has no way out" {
+    provide { std.sys.Clock.Fixed } {
+        let g = Game.on(42, 1, hand_made(2)?)
+        for a in [Action.East, .East, .South] { let _ = g.apply(.Go(a)) }
+        check_screens(g, ["NO WAY OUT", "130 positions", "u undo"])
+        let g = Game.on(42, 1, map(["######", "#@.g>#", "######"])?)
+        for _ in 0..2u64 { let _ = g.apply(.Go(.Wait)) }
+        assert g.now().state.caught
+        check_screens(g, ["CAUGHT", "u undo", "r restart"])
+    }
+}
+
+test "the screen counts the dungeons it throws away" {
+    provide { std.sys.Clock.Fixed } {
+        let g = Game.new(3)?
+        for _ in 0..HAND_MADE { let _ = g.apply(.NextFloor) }
+        for i in 1..=10u64 { g.tick(i * 40_000_000) }
+        check_screens(g, ["Digging", "30 drawn", "had no way out", "Seed 3."])
+    }
+}
+
+test "a small terminal gets a message instead of a mess" {
+    provide { std.sys.Clock.Fixed } {
+        let g = Game.new(1)?
+        let app = tui.TestApp.new<Msg>(60, 20)
+        app.draw { mut v => draw(g, mut v) }
+        assert app.contains("crypt needs a terminal of at least 80 x 24")
+    }
+}
+
+test "figures slide between squares and arrive" {
+    let l = map(["#####", "#@.>#", "#####"])?
+    assert between(l, 6, 7, 0.0) == (1, 1)
+    assert between(l, 6, 7, 0.5) == (4, 1)
+    assert between(l, 6, 7, 1.0) == (7, 1)
+    let p = paint(l, l.start, l.start, 1.0, .Normal)
+    assert p.width == 3 * SIDE + 2 && p.height == SIDE + 2
+}
+
+test "numbers read well" {
+    assert grouped(7) == "7" && grouped(1234) == "1,234" && grouped(1000000) == "1,000,000"
+    assert milliseconds(40_000) == "0.04" && milliseconds(123_456_789) == "123"
+    assert plural(1, "move") == "1 move" && plural(1200, "move") == "1,200 moves"
+}

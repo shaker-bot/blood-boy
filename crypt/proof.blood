@@ -1,0 +1,57 @@
+/// Hands the game to Blood's model checker and reads the answer back.
+///
+/// The checker is asked to prove "the hero never escapes". If that is false, its shortest
+/// counterexample is the shortest way out. If it proves it, there is no way out.
+namespace crypt
+
+/// The most positions one search may visit before it gives up without an answer.
+pub const SEARCH_LIMIT: u64 = 200_000
+
+pub struct Dungeon {
+    pub level: Level
+    pub from: State
+}
+
+pub enum Answer {
+    /// The shortest way out. No shorter one exists.
+    WayOut(Vec<Action>)
+    /// Every reachable position was visited and none of them is an escape.
+    NoWayOut
+    /// The search hit its limit first, so this says nothing either way.
+    NotProved
+}
+
+pub struct Proof {
+    pub answer: Answer
+    /// How many different positions the checker visited.
+    pub positions: u64
+}
+
+impl verify.Model<State, Action> for Dungeon {
+    fn init(m: Self, mut out: Vec<State>) { out.push(m.from) }
+
+    fn actions(m: Self, s: State, mut out: Vec<Action>) {
+        if m.level.is_over(s) { return }
+        for a in [Action.Wait, .North, .East, .South, .West] { out.push(a) }
+    }
+
+    fn step(m: Self, s: State, a: Action) -> Option<State> { step(m.level, s, a) }
+
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if m.level.escaped(s) { broken.push(verify.FailureId.invariant("hero", .Custom("escaped"))) }
+    }
+}
+
+/// Moves on the shortest way out, or 0 when there is none to show.
+pub fn Proof.moves(p: Proof) -> u64 { if p.answer is .WayOut(path) { path.len() } else { 0 } }
+
+pub fn prove(level: Level, from: State, limit: u64 = SEARCH_LIMIT) -> Proof {
+    let dungeon = Dungeon { level: level.clone(), from }
+    let found = verify.spec<Dungeon, State, Action>(dungeon).try_explore(.{ name: "crypt", max_states: .Some(limit) })
+    let answer: Answer = match found.verdict {
+        .Violated { witness: .Trace { steps, .. }, .. } => .WayOut(steps.clone())
+        .Proved { .. } => .NoWayOut
+        _ => .NotProved
+    }
+    Proof { answer, positions: found.space.states_len() }
+}

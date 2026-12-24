@@ -1,0 +1,284 @@
+/// Paints a position as pixels: 6 x 6 per square, lit by the hero's torch. The screen shows two
+/// pixels per character with the half block, so a pixel is close to square.
+namespace crypt
+
+/// Pixels along one side of a square.
+pub const SIDE: u64 = 6
+
+@derive(Copy, Eq, Show)
+pub struct Rgb {
+    pub r: u8 = 0
+    pub g: u8 = 0
+    pub b: u8 = 0
+}
+
+/// A picture of the map without its outer wall, which is drawn as a frame one pixel wide.
+pub struct Picture {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<Rgb>
+}
+
+/// How the whole picture is tinted.
+@derive(Copy, Eq, Show)
+pub enum Mood { Normal, Lost, Caught }
+
+const HERO: [str; 6] = [
+    "..rr.."
+    ".rffr."
+    ".rffry"
+    "rrrrRy"
+    "rRrrR."
+    ".R..R."
+]
+const GHOUL: [str; 6] = [
+    ".gggg."
+    "gggggg"
+    "gegegg"
+    "gggggG"
+    "GggGg."
+    "G.G..G"
+]
+const SKULL: [str; 6] = [
+    ".wwww."
+    "wwwwww"
+    "wwwwww"
+    "wwwwww"
+    ".wWWw."
+    ".w.w.."
+]
+const KEY: [str; 6] = [
+    "......"
+    ".yy..."
+    "y..yyy"
+    "y..y.y"
+    ".YY..."
+    "......"
+]
+const DOOR: [str; 6] = [
+    "BBBBBB"
+    "BbdbdB"
+    "BbdbdB"
+    "BbyydB"
+    "BbyydB"
+    "BbdbdB"
+]
+const DOORWAY: [str; 6] = [
+    "B....B"
+    "B....B"
+    "B....B"
+    "B....B"
+    "B....B"
+    "B....B"
+]
+const STAIRS: [str; 6] = [
+    ".1111."
+    "111111"
+    "122221"
+    "122221"
+    "133331"
+    "133331"
+]
+const CRACKS: [str; 6] = [
+    "ssksss"
+    "ssskss"
+    "sskkkk"
+    "kksSsS"
+    "sskSss"
+    "SkSSsS"
+]
+const PIT: [str; 6] = [
+    "PPPPPP"
+    "pppppp"
+    "000000"
+    "000000"
+    "000000"
+    "000000"
+]
+const BONES: [str; 6] = [
+    "......"
+    "WW..W."
+    "..WW.."
+    ".W..WW"
+    "..W..."
+    "......"
+]
+
+priv fn paint_of(c: u8) -> u32 {
+    match c {
+        'r' => 0xe0394a
+        'R' => 0x9c2233
+        'f' => 0xf2c9a0
+        'y' => 0xffc84a
+        'Y' => 0xc98f22
+        'g' => 0x7fbf5a
+        'G' => 0x4f8a3c
+        'e' => 0xff3b30
+        'w' => 0xe9e4d4
+        'W' => 0xb5ad98
+        'b' => 0xa06a3c
+        'B' => 0x5a3720
+        'd' => 0x7d4f2b
+        's' => 0x7c7768
+        'S' => 0x67624f
+        '1' => 0x3fd6c0
+        '2' => 0x1f8f86
+        '3' => 0x0f4f52
+        'k' => 0x23212c
+        'P' => 0x3a3444
+        'p' => 0x1b1822
+        _ => 0x08070b
+    }
+}
+
+pub fn rgb(hex: u32) -> Rgb {
+    Rgb { r: (hex >> 16 & 255).to_u8(), g: (hex >> 8 & 255).to_u8(), b: (hex & 255).to_u8() }
+}
+
+priv fn scaled(c: u8, by: f64) -> u8 { std.num.clamp(c.to_f64() * by, 0.0, 255.0).to_u8() }
+
+pub fn Rgb.lit(c: Rgb, r: f64, g: f64, b: f64) -> Rgb {
+    Rgb { r: scaled(c.r, r), g: scaled(c.g, g), b: scaled(c.b, b) }
+}
+
+priv fn mix(from: f64, to: f64, share: f64) -> f64 { from + (to - from) * share }
+
+/// A repeatable speckle for stone: 0.92 to 1.08.
+priv fn grain(x: u64, y: u64) -> f64 { 0.92 + 0.16 * (std.rand.splitmix_mix(x * 131 + y) % 100).to_f64() / 100.0 }
+
+/// Stamps a sprite with its top left corner at `(x, y)`. `.` is see-through.
+priv fn Picture.stamp(mut p: Picture, sprite: [str; 6], x: u64, y: u64) {
+    for dy in 0..SIDE {
+        for dx in 0..SIDE {
+            let c = sprite[dy].byte(dx)
+            if c != '.' { p.pixels[(y + dy) * p.width + x + dx] = rgb(paint_of(c)) }
+        }
+    }
+}
+
+/// Bare floor or wall. A wall with open floor below it shows its brick face.
+priv fn Picture.lay_stone(mut p: Picture, l: Level, square: u8, x: u64, y: u64) {
+    let wall = l.at(square) is .Wall
+    let below = square.to_u64() + l.width.to_u64()
+    let face = wall && below < l.tiles.len() && !(l.tiles[below] is .Wall)
+    for dy in 0..SIDE {
+        for dx in 0..SIDE {
+            let base: u32 = if !wall {
+                if dx == SIDE - 1 || dy == SIDE - 1 { 0x37343f } else { 0x45414e }
+            } else {
+                // Bricks two pixels tall, every other course shifted by half a brick.
+                let mortar = dy % 3 == 2 || dx == dy / 3 * 3 + 1
+                let shade = face && dy > 2
+                if mortar { if shade { 0x332c3d } else { 0x544b60 } } else if shade { 0x5a5066 } else { 0x857b92 }
+            }
+            let k = grain(x + dx, y + dy)
+            p.pixels[(y + dy) * p.width + x + dx] = rgb(base).lit(k, k, k)
+        }
+    }
+}
+
+/// Top left pixel of a square, inside the one-pixel frame.
+priv fn corner(l: Level, square: u8) -> (u64, u64) {
+    let (x, y) = (square % l.width, square / l.width)
+    ((x.to_u64() - 1) * SIDE + 1, (y.to_u64() - 1) * SIDE + 1)
+}
+
+/// Where a figure is drawn while it slides from one square to the next. `share` runs from 0 to 1.
+priv fn between(l: Level, from: u8, to: u8, share: f64) -> (u64, u64) {
+    let (a, b) = (corner(l, from), corner(l, to))
+    let x = mix(a.0.to_f64(), b.0.to_f64(), share) + 0.5
+    let y = mix(a.1.to_f64(), b.1.to_f64(), share) + 0.5
+    (x.to_u64(), y.to_u64())
+}
+
+/// A sentry looks the way it is walking; from behind it shows no eyes.
+priv fn Picture.give_eyes(mut p: Picture, way: Action, x: u64, y: u64) {
+    let (left, right) = match way {
+        .East => (3u64, 5u64)
+        .West => (0u64, 2u64)
+        _ => (1u64, 4u64)
+    }
+    if way is .North { return }
+    for dx in [left, right] { p.pixels[(y + 2) * p.width + x + dx] = rgb(0xff7a1a) }
+    for dx in [left, right] { p.pixels[(y + 3) * p.width + x + dx] = rgb(0x2a1a14) }
+}
+
+priv fn Picture.light(mut p: Picture, torch: (u64, u64), stairs: (u64, u64), mood: Mood) {
+    let (tx, ty) = (torch.0.to_f64() + 2.5, torch.1.to_f64() + 2.5)
+    let (sx, sy) = (stairs.0.to_f64() + 2.5, stairs.1.to_f64() + 2.5)
+    for y in 0..p.height {
+        for x in 0..p.width {
+            let (px, py) = (x.to_f64(), y.to_f64())
+            let torch_d = (px - tx) * (px - tx) + (py - ty) * (py - ty)
+            let stairs_d = (px - sx) * (px - sx) + (py - sy) * (py - sy)
+            let warm = 0.6 / (1.0 + torch_d / 140.0)
+            let cold = 0.45 / (1.0 + stairs_d / 30.0)
+            let c = p.pixels[y * p.width + x]
+            p.pixels[y * p.width + x] = match mood {
+                .Normal => c.lit(0.62 + warm, 0.62 + warm * 0.75 + cold * 0.6, 0.68 + warm * 0.4 + cold * 0.6)
+                .Lost => {
+                    let grey = (c.r.to_f64() + c.g.to_f64() + c.b.to_f64()) / 3.0
+                    let k = 0.45 + warm * 0.4
+                    Rgb { r: 255, g: 255, b: 255 }.lit(mix(grey, c.r.to_f64(), 0.35) * k / 255.0, mix(grey, c.g.to_f64(), 0.35) * k / 255.0, mix(grey, c.b.to_f64(), 0.35) * k / 255.0)
+                }
+                .Caught => c.lit(0.75 + warm, 0.25 + warm * 0.4, 0.28 + warm * 0.4)
+            }
+        }
+    }
+}
+
+/// Marks a square with a frame of `glow` (0 to 1) strong gold.
+pub fn Picture.mark(mut p: Picture, l: Level, square: u8, glow: f64) {
+    let (x, y) = corner(l, square)
+    let gold = rgb(0xffc84a)
+    for dy in 0..SIDE {
+        for dx in 0..SIDE {
+            if dx > 0 && dy > 0 && dx < SIDE - 1 && dy < SIDE - 1 { continue }
+            let c = p.pixels[(y + dy) * p.width + x + dx]
+            p.pixels[(y + dy) * p.width + x + dx] = Rgb {
+                r: mix(c.r.to_f64(), gold.r.to_f64(), glow).to_u8()
+                g: mix(c.g.to_f64(), gold.g.to_f64(), glow).to_u8()
+                b: mix(c.b.to_f64(), gold.b.to_f64(), glow).to_u8()
+            }
+        }
+    }
+}
+
+/// Paints the level with every figure `share` of the way from its square in `before` to its square
+/// in `now`.
+pub fn paint(l: Level, before: State, now: State, share: f64, mood: Mood) -> Picture {
+    let width = (l.width.to_u64() - 2) * SIDE + 2
+    let height = (l.height().to_u64() - 2) * SIDE + 2
+    let p = Picture { width, height, pixels: Vec.filled<Rgb>(width * height, rgb(0x7d7488)) }
+    let stairs = (0u64, 0u64)
+    for y in 1..l.height() - 1 {
+        for x in 1..l.width - 1 {
+            let square = y * l.width + x
+            let (px, py) = corner(l, square)
+            p.lay_stone(l, square, px, py)
+            match l.at(square) {
+                .Exit => { p.stamp(STAIRS, px, py); stairs = (px, py) }
+                .Key(i) => if !now.has_taken(i) { p.stamp(KEY, px, py) }
+                .Door(i) => p.stamp(if now.has_opened(i) { DOORWAY } else { DOOR }, px, py)
+                .Pit(i) => p.stamp(if now.has_pit(i) { PIT } else if now.has_bones(i) { BONES } else { CRACKS }, px, py)
+                .Wall | .Floor => {}
+            }
+        }
+    }
+    let torch = between(l, before.hero, now.hero, share)
+    if !l.escaped(now) || share < 1.0 { p.stamp(HERO, torch.0, torch.1) }
+    for i in 0..l.monsters.len() {
+        if now.monsters[i] == GONE { continue }
+        let from = if before.monsters[i] == GONE { now.monsters[i] } else { before.monsters[i] }
+        let (x, y) = between(l, from, now.monsters[i], share)
+        match l.monsters[i] {
+            .Ghoul => p.stamp(GHOUL, x, y)
+            .Sentry { sideways } => {
+                p.stamp(SKULL, x, y)
+                p.give_eyes(now.heading(i, sideways), x, y)
+            }
+        }
+    }
+    p.light(torch, stairs, mood)
+    p
+}
