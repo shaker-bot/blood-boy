@@ -1,0 +1,106 @@
+/// Gives every instrument its sound, by handing each hit to the audio package's score.
+namespace pulse
+
+/// Left or right, for instruments that move around. Odd and even counts of set bits come up
+/// equally often whether notes fall on every step, every other one or every beat.
+priv fn side(step: u64) -> f32 { if step.popcount() % 2 == 0 { -1.0 } else { 1.0 } }
+
+priv fn drum(mut sc: audio.Score, role: audio.PadRole, h: Hit, vel: f32, pitch: f32) {
+    sc.drum_hit(audio.DrumSpec { rack: audio.Rack.braun_kit(), role, at_ns: h.at_ns, vel, pitch_st: pitch })
+}
+
+/// A chord sung by four voices, spread from left to right.
+priv fn sing(mut sc: audio.Score, v: Voicing, lift: f32, spec: audio.VocalSpec) {
+    let notes = [v.root, v.upper[0], v.upper[1], v.upper[2]]
+    let pans: [f32; 4] = [0.0, -0.45, 0.45, 0.1]
+    for i in 0..4 {
+        // The top note carries the harmony, so it is the clearest.
+        let vel = spec.vel * if i == 3 { 1.0 } else { 0.84 }
+        sc.vocal_note(audio.VocalSpec { midi: notes[i].to_f32() + lift, vel, pan: pans[i], ..spec })
+    }
+}
+
+priv fn perform(mut sc: audio.Score, song: Song, t: Track, v: Voicing, h: Hit) {
+    let instrument = INSTRUMENTS[t.instrument]
+    let at_ns = h.at_ns
+    let vel = h.gain * instrument.gain
+    let lift = (t.octave * 12).to_f32()
+    // The key note near the bottom of the instrument, for drums and effects that are tuned.
+    let tonic = place(song.key.root_pc.to_u64(), instrument.low.to_u64()).to_f32()
+    let note = if instrument.kind is .Follow | .Melody { t.note(song, v.chord, h.cell) } else { tonic }
+    match instrument.voice {
+        .Kick => drum(mut sc, .Kick, h, vel, 0.0)
+        .Snare => {
+            drum(mut sc, .Clap, h, vel * 0.8, -4.0)
+            drum(mut sc, .Rim, h, vel * 0.7, -7.0)
+            // The rattle of the wires under the drum.
+            sc.chip_note(audio.ChipSpec { at_ns, dur_ns: 130_000_000, midi: 108.0, vel: vel * 0.35, wave: .Noise, decay_ms: 45.0, sustain: 0.0, release_ms: 20.0, room: 0.2 })
+        }
+        .Clap => drum(mut sc, .Clap, h, vel, 0.0)
+        .Rim => drum(mut sc, .Rim, h, vel, 0.0)
+        .Hat => drum(mut sc, .ClosedHat, h, vel, 0.0)
+        .Open => drum(mut sc, .OpenHat, h, vel, 0.0)
+        // A heartbeat is two valves closing: X is the deep "lub", x the shorter, higher "dub".
+        .Heart => if h.cell == 'X' {
+            sc.boom(audio.BoomSpec { at_ns, midi: tonic, vel, decay_ms: 380.0, punch: 0.45, grit: 0.35, room: 0.30 })
+        } else {
+            sc.boom(audio.BoomSpec { at_ns, midi: tonic + 7.0, vel, decay_ms: 230.0, punch: 0.35, grit: 0.25, room: 0.30 })
+        }
+        .Boom => sc.boom(audio.BoomSpec { at_ns, midi: tonic, vel, decay_ms: 1500.0, punch: 0.75, grit: 0.45, room: 0.70 })
+        .Bass => sc.bass_note_ns(audio.Rack.warm_analog_sub(), at_ns, h.hold_ns / 10 * 9, note, vel, 0.0)
+        .Growl => sc.reese_note(audio.ReeseSpec { at_ns, dur_ns: h.hold_ns / 10 * 9, midi: note, vel })
+        .Arp => sc.glass(audio.GlassSpec { at_ns, midi: note, vel, pan: 0.42 * side(h.step) })
+        .Chip => sc.chip_note(audio.ChipSpec { at_ns, dur_ns: h.hold_ns / 100 * 88, midi: note, vel, pan: 0.1, decay_ms: 160.0, sustain: 0.62, release_ms: 40.0, room: 0.25 })
+        .Strings => sc.string_pluck(audio.PluckSpec { pan: -0.2, ..audio.PluckSpec.nylon_guitar(at_ns, note, vel) })
+        .Keys => {
+            let beats = h.hold_ns.to_f32() / song.groove().grid.beat_ns().to_f32()
+            let rack = audio.Rack.glass_fm_pluck().tight(0.35).bright(0.34).warm(0.6).room(0.30)
+            sc.glass(audio.GlassSpec { rack, at_ns, midi: note, vel, pan: 0.18, decay_mul: audio.clamp_f32(1.0 + beats, 1.2, 4.0) })
+        }
+        // A bell is heard an octave above its lowest partial.
+        .Bell => sc.modal_hit(audio.ModalSpec { at_ns, midi: note - 12.0, vel, pan: 0.35 * side(h.step), material: .Bell, tight: 0.35, bright: 0.45, room: 0.55 })
+        .Singer => sc.vocal_note(audio.VocalSpec { at_ns, dur_ns: h.hold_ns, midi: note, vel, vowel: .O, vowel_end: .A, attack_ms: 60.0, release_ms: 260.0, vibrato_cents: 16.0, detune_cents: 3.0, room: 0.60 })
+        .Pad => sing(mut sc, v, lift, audio.VocalSpec { at_ns, dur_ns: h.hold_ns, vel, vowel: .U, vowel_end: .O, attack_ms: 180.0, release_ms: 200.0, breath: 0.05, bright: 0.28, vibrato_cents: 4.0, detune_cents: 9.0, room: 0.40 })
+        .Choir => sing(mut sc, v, lift, audio.VocalSpec { at_ns, dur_ns: h.hold_ns, vel, vowel: .O, vowel_end: .A, attack_ms: 110.0, release_ms: 200.0, breath: 0.18, bright: 0.55, vibrato_cents: 14.0, room: 0.65 })
+        .Strum => {
+            let low = place(v.root, instrument.low.to_u64())
+            let notes = [low, low + v.chord.fifth, v.upper[0], v.upper[1], v.upper[2]]
+            for i in 0..notes.len() {
+                let late = i * 16_000_000
+                sc.string_pluck(audio.PluckSpec { pan: -0.3 + 0.15 * i.to_f32(), ..audio.PluckSpec.nylon_guitar(at_ns + late, notes[i].to_f32() + lift, vel * (0.9 - 0.06 * i.to_f32())) })
+            }
+        }
+        .Riser => sc.riser_ns(audio.Rack.tension_riser(), at_ns, at_ns + h.hold_ns, audio.lin_to_db(vel.to_f64()))
+        .Swell => sc.swell(audio.SwellCue { end_ns: at_ns + h.hold_ns, len_ns: h.hold_ns, midi: tonic, gain_db: audio.lin_to_db(vel.to_f64()) })
+    }
+}
+
+/// The whole song as events for the audio package.
+pub fn Song.score(song: Song) -> audio.Score {
+    let sc = audio.Score.new(song.groove(), song.key, song.length_ns())
+    sc.sidechain_pump_db(song.pump)
+    sc.master_target(song.loudness, -1.0)
+    match song.space {
+        .Dry => sc.space(0.4, 4.0, 0.60, 0.55)
+        .Room => sc.space(1.2, 12.0, 0.50, 0.80)
+        .Hall => sc.space(2.6, 22.0, 0.45, 1.10)
+        .Cathedral => sc.space(4.8, 34.0, 0.42, 1.35)
+    }
+    sc.tail_fade(song.music_ns())
+    let first: u64 = 0
+    let last: Option<Voicing> = .None
+    for index in song.play {
+        let section = song.sections[index]
+        let voicings = section.voicings(song, last)
+        for t in section.tracks {
+            for h in t.hits(song, section, first) {
+                perform(mut sc, song, t, chord_at(voicings, h.step - first), h)
+            }
+        }
+        last = .Some(voicings[voicings.len() - 1].clone())
+        first += section.bars * song.steps_per_bar()
+    }
+    sc
+}
+
+pub fn Song.render(song: Song) -> audio.Buffer { song.score().bounce(audio.KitBank.empty()) }

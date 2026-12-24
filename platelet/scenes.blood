@@ -1,0 +1,210 @@
+/// The ready-made worlds. Every scene measures itself against the world it is given, so the same
+/// code fills a wide desktop window and a tall phone.
+namespace platelet
+
+@derive(Copy, Eq, Show)
+pub enum Scene { Leak, Hourglass, Volcano, Cabin, Garden }
+
+pub const SCENES: [Scene; 5] = [.Leak, .Hourglass, .Volcano, .Cabin, .Garden]
+
+/// A world being built. Positions are cells from the top left.
+struct Stage {
+    cells: Vec<Cell>
+    w: i32
+    h: i32
+    rng: Rng
+}
+
+/// Fills everything from one corner up to, but not including, the other.
+priv fn Stage.rect(mut s: Stage, x0: i32, y0: i32, x1: i32, y1: i32, kind: Kind) {
+    for y in std.num.max(y0, 1)..std.num.min(y1, s.h - 1) {
+        for x in std.num.max(x0, 1)..std.num.min(x1, s.w - 1) {
+            s.cells[(y * s.w + x).to_u64()] = Cell.new(kind, s.rng.next())
+        }
+    }
+}
+
+/// A rectangle and its mirror image on the other side of the world.
+priv fn Stage.both(mut s: Stage, x0: i32, y0: i32, x1: i32, y1: i32, kind: Kind) {
+    s.rect(x0, y0, x1, y1, kind)
+    s.rect(s.w - x1, y0, s.w - x0, y1, kind)
+}
+
+priv fn Stage.line(mut s: Stage, x0: i32, y0: i32, x1: i32, y1: i32, radius: u32, kind: Kind) {
+    draw(mut s.cells, s.w.to_u64(), Stroke { x0, y0, x1, y1, radius }, kind, mut s.rng)
+}
+
+/// The scene, `width` by `height` cells.
+pub fn build(scene: Scene, width: u64, height: u64, seed: u32) -> Vec<Cell> {
+    let cells = Vec.filled<Cell>(width * height, Cell {})
+    clear(mut cells, width)
+    let s = Stage { cells, w: width.to_i32(), h: height.to_i32(), rng: Rng.at(seed, 0) }
+    match scene {
+        .Leak => leak(mut s)
+        .Hourglass => hourglass(mut s)
+        .Volcano => volcano(mut s)
+        .Cabin => cabin(mut s)
+        .Garden => garden(mut s)
+    }
+    s.cells
+}
+
+/// The name of the toy, nine rows high.
+pub const WORD: [str; 9] = [
+    "......##.........#.........##.........#..",
+    ".......#.........#..........#.........#..",
+    "#####..#..#####.####.#####..#..#####.####",
+    "#...#..#......#..#...#...#..#..#...#..#..",
+    "#...#..#..#####..#...#####..#..#####..#..",
+    "#...#..#..#...#..#...#......#..#......#..",
+    "#####..##.#####..###.#####..##.#####..###",
+    "#........................................",
+    "#........................................",
+]
+
+/// The name in glass tubes full of blood. The first letter has a hole in its foot.
+priv fn leak(mut s: Stage) {
+    let u = std.num.max(std.num.min((s.w - 10) / 41, s.h / 18), 2)
+    let left = (s.w - 41 * u) / 2
+    let top = s.h / 8
+    for row in 0..9i32 {
+        for col in 0..41i32 {
+            if WORD[row.to_u64()].byte(col.to_u64()) == '#' {
+                let x = left + col * u
+                let y = top + row * u
+                s.rect(x, y, x + u, y + u, .Blood)
+            }
+        }
+    }
+    // Blood with air beside it becomes the wall of its own tube.
+    let width = s.w.to_u64()
+    for at in width..s.cells.len() - width {
+        if !(s.cells[at].kind is .Blood) { continue }
+        for i in 0..8u32 {
+            if s.cells[beside(at, width, i)].kind is .Air { s.cells[at].kind = .Glass }
+        }
+    }
+    let foot = top + 9 * u
+    s.rect(left + u / 2, foot - 1, left + u / 2 + 1, foot, .Air)
+
+    let bench = s.h - s.h / 6
+    s.rect(1, bench, s.w, s.h, .Stone)
+    // A dish under the leak, a camp fire, and a pond with seeds in its bed.
+    let dish = s.w / 4
+    let deep = s.h / 10
+    s.rect(1, bench, dish, bench + deep, .Air)
+    let mid = s.w / 2
+    let r = s.w / 16
+    s.line(mid - r, bench - 2, mid + r, bench - 2, 1, .Wood)
+    s.line(mid - r + 3, bench - 5, mid + 2, bench - r, 1, .Wood)
+    s.line(mid + r - 3, bench - 5, mid - 2, bench - r, 1, .Wood)
+    s.rect(mid - r / 2, bench - 7, mid + r / 2, bench - 4, .Fire)
+    let pond = s.w - s.w / 3
+    s.rect(pond, bench, s.w - 4, bench + deep, .Water)
+    s.rect(pond, bench + deep - 3, s.w - 4, bench + deep, .Sand)
+    for i in 0..5i32 {
+        let x = pond + 6 + i * (s.w - 14 - pond) / 5
+        s.rect(x, bench + deep - 4, x + 2, bench + deep - 3, .Plant)
+    }
+}
+
+priv fn hourglass(mut s: Stage) {
+    let mid = s.w / 2
+    let waist = s.h / 2
+    let half = s.h / 2 - s.h / 12
+    let r = std.num.min(s.w * 2 / 5, half * 7 / 10)
+    // Sand first, so that the glass goes over its edges and leaves no grain stuck in the wall.
+    for y in waist - half + half / 4..waist - 2 {
+        let reach = std.num.min(r, 3 + waist - y)
+        s.rect(mid - reach, y, mid + reach + 1, y + 1, .Sand)
+    }
+    // The sides slope at 45 degrees, the steepest a heap of sand can stand.
+    for end in [-1i32, 1] {
+        for side in [-1i32, 1] {
+            s.line(mid + side * 3, waist, mid + side * r, waist + end * (r - 3), 1, .Glass)
+            s.line(mid + side * r, waist + end * (r - 3), mid + side * r, waist + end * half, 1, .Glass)
+        }
+        s.line(mid - r - 5, waist + end * half, mid + r + 5, waist + end * half, 2, .Wood)
+    }
+}
+
+priv fn volcano(mut s: Stage) {
+    let mid = s.w / 2
+    let peak = s.h / 3
+    let sea = s.h * 3 / 4
+    let floor = s.h - s.h / 14
+    s.rect(1, sea, s.w, s.h, .Water)
+    s.rect(1, floor, s.w, s.h, .Stone)
+    let foot = std.num.min(s.w * 2 / 5, s.h - peak)
+    let crater = s.w / 16
+    for y in peak..floor {
+        let r = crater + 3 + (foot - crater) * (y - peak) / (floor - peak)
+        s.rect(mid - r, y, mid + r, y + 1, .Stone)
+    }
+    // Filled past the brim, so it runs over on both sides.
+    s.rect(mid - crater, peak, mid + crater, peak + s.h / 5, .Lava)
+    s.rect(mid - crater - 2, peak - s.h / 12, mid + crater + 2, peak, .Lava)
+    for i in 1..4i32 {
+        for side in [-1i32, 1] {
+            let y = peak + (sea - peak) * i / 4
+            let x = mid + side * (crater + 3 + (foot - crater) * (y - peak) / (floor - peak))
+            s.line(x, y, x, y - s.h / 16, 0, .Wood)
+            s.line(x, y - s.h / 16, x, y - s.h / 16 - 2, 3, .Plant)
+        }
+    }
+}
+
+/// The fire below burns through the floor of the water tank on the roof, which puts it out.
+priv fn cabin(mut s: Stage) {
+    let mid = s.w / 2
+    let ground = s.h - s.h / 8
+    let r = std.num.min(s.w / 4, s.h / 3)
+    let eaves = ground - r
+    s.rect(1, ground, s.w, s.h, .Stone)
+    s.rect(1, ground - 2, s.w, ground, .Sand)
+    for side in [-1i32, 1] {
+        s.line(mid + side * r, ground - 1, mid + side * r, eaves, 1, .Wood)
+        s.line(mid + side * (r + 8), eaves + 6, mid + side * (r / 2), eaves - r / 3, 2, .Wood)
+        s.line(mid + side * (r / 2), eaves - r / 3, mid + side * (r / 2), eaves - r, 1, .Glass)
+    }
+    s.line(mid - r, eaves, mid + r, eaves, 1, .Wood)
+    s.line(mid - r / 2, eaves - r / 3, mid + r / 2, eaves - r / 3, 1, .Wood)
+    s.rect(mid - r / 2 + 2, eaves - r + 4, mid + r / 2 - 1, eaves - r / 3 - 1, .Water)
+    s.line(mid - r / 3, ground - 3, mid + r / 3, ground - 3, 1, .Wood)
+    s.line(mid, ground - 3, mid, eaves, 1, .Wood)
+    s.rect(mid - r / 3, ground - 8, mid - 3, ground - 5, .Fire)
+    for x in [s.w / 12, s.w - s.w / 12] {
+        s.line(x, ground - 1, x, ground - r / 2, 1, .Wood)
+        s.line(x, ground - r / 2, x, ground - r, (r / 5).to_u32(), .Plant)
+    }
+}
+
+/// Two leaking tanks, one of water and one of blood, over trays of seedlings.
+priv fn garden(mut s: Stage) {
+    let floor = s.h - s.h / 12
+    s.rect(1, floor, s.w, s.h, .Stone)
+    s.rect(1, floor - 3, s.w, floor, .Sand)
+    let x = s.w / 14
+    let long = s.w / 4
+    let deep = 5 + s.h / 6
+    s.both(x, 5, x + long, deep, .Glass)
+    s.rect(x + 2, 5, x + long - 2, deep - 2, .Water)
+    s.rect(s.w - x - long + 2, 5, s.w - x - 2, deep - 2, .Blood)
+    s.both(x + long / 6, deep - 2, x + long / 6 + 1, deep, .Air)
+    for shelf in 0..3i32 {
+        let from = x + shelf * s.w / 12
+        let to = from + long
+        let y = s.h * (9 + shelf * 4) / 22
+        s.both(from, y - 7, to, y + 2, .Stone)
+        s.both(from + 2, y - 7, to - 2, y - 2, .Air)
+        s.both(from + 2, y - 2, to - 2, y, .Sand)
+        // High at the back and low at the front, so a full tray spills onto the next one down.
+        s.both(from, y - s.h / 8, from + 2, y, .Stone)
+        s.both(to - 2, y - 7, to, y - 4, .Air)
+        for i in 2..6i32 {
+            let seed = from + i * long / 6 - 2
+            s.both(seed, y - 3, seed + 1, y - 2, .Plant)
+        }
+    }
+    for i in 5..8i32 { s.both(s.w * i / 16, floor - 4, s.w * i / 16 + 1, floor - 3, .Plant) }
+}

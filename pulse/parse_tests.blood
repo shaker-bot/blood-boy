@@ -1,0 +1,195 @@
+namespace pulse
+
+/// The faults of a song that must not be readable, as "line:column text".
+priv fn faults(source: str) -> Vec<str> {
+    let song = parse(source) catch {
+        Unreadable { faults } => { return ["${f.line}:${f.col} ${f.text}" for f in faults] }
+    }
+    ["read as '${song.title}'"]
+}
+
+/// The first fault of a song with one short section around `track`, which is on line 2.
+priv fn track_fault(track: str) -> str { faults("section a 2\n$track\n")[0].clone() }
+
+test "a song with everything in it" {
+    let s = parse("""
+        # a comment
+        title     Low Tide   # and another
+        tempo     84.5
+        key       f# minor
+        meter     3/4
+        swing     60
+        space     cathedral
+        pump      0
+        loudness  -20
+        seed      9
+
+        section a 2
+          chords  i V7
+          bass-:3>7  1~.. .... 5...
+        section b 1
+          kick x...
+        play a b
+        play a
+        """)?
+    assert s.title == "Low Tide"
+    assert s.tempo == 84.5
+    assert s.key == audio.Key { root_pc: 6, scale: .Minor }
+    assert s.key_name == "F# minor"
+    assert s.beats == 3
+    assert s.swing == 60.0
+    assert s.space is .Cathedral
+    assert s.pump == 0.0
+    assert s.loudness == -20.0
+    assert s.seed == 9
+    assert s.play == [0, 1, 0]
+    assert s.bars() == 5
+    let bass = s.sections[0].tracks[0]
+    assert INSTRUMENTS[bass.instrument].name == "bass"
+    assert bass.octave == -1
+    assert bass.from == 3 && bass.to == 7
+    assert bass.steps == "1~......5..."
+}
+
+test "a song without settings or a play line still plays, in the order written" {
+    let s = parse("section a 1\nkick x\nsection b 1\nkick x")?
+    assert s.title == "Untitled"
+    assert s.key_name == "C major"
+    assert s.play == [0, 1]
+}
+
+test "a byte-order mark, Windows line ends and tabs change nothing" {
+    let s = parse("\u{FEFF}title Hi\r\nsection a 1\r\n\tkick\tx... x...\tx...x...\r\n")?
+    assert s.title == "Hi"
+    assert s.sections[0].tracks[0].steps == "x...x...x...x..."
+}
+
+test "a # after a letter is a note, and after a space a comment" {
+    assert parse("key F# major #why not\nsection a 1")?.key.root_pc == 6
+    assert parse("key Cb major\nsection a 1")?.key.root_pc == 11
+    assert parse("key B# major\nsection a 1")?.key.root_pc == 0
+}
+
+test "a line that starts with | carries the track on" {
+    let s = parse("section a 2\nchip 1~~~ 2... 3... 4... |\n | 5... .... .... ....")?
+    assert s.sections[0].tracks[0].steps == "1~~~2...3...4...5..............."
+}
+
+test "chords last a bar each, and share a bar between marks" {
+    let plain = parse("section a 4\nchords i VI")?.sections[0]
+    assert plain.cycle == 32
+    assert [c.step for c in plain.changes] == [0, 16]
+    let shared = parse("section a 4\nchords | i | VI VII |")?.sections[0]
+    assert shared.cycle == 32
+    assert [c.step for c in shared.changes] == [0, 16, 24]
+    assert [c.chord.degree for c in shared.changes] == [1, 6, 7]
+}
+
+test "each fault names its line and column" {
+    assert faults("tempo 100\nsection a 1\n  kick x..q............") == ["3:11 'q' is not a step for kick, expected x, X, o or ."]
+    assert faults("key H minor\nsection a 1")[0] == "1:5 there is no note 'H', expected A to G with an optional # or b"
+    assert faults("key D moody\nsection a 1")[0].starts_with("1:7 there is no scale 'moody'")
+    assert faults("section a 2\nchords c V")[0].starts_with("2:8 there is no chord 'c'")
+    assert faults("section a 2\nchords I | V Iv")[0].starts_with("2:14 there is no chord 'Iv'")
+    assert faults("section a 1\nplay a b")[0].starts_with("2:8 there is no section called 'b'")
+}
+
+test "columns count characters, not bytes" {
+    assert faults("section a 1\nkick x..♥............") == ["2:9 '♥' is not a step for kick, expected x, X, o or ."]
+    assert faults("section été 1\nplay été hiver")[0].starts_with("2:10 there is no section called 'hiver'")
+}
+
+test "a missing value is reported at the end of its line" {
+    assert faults("tempo   # fast\nsection a 1")[0] == "1:6 tempo has no value, expected a number from 40 to 240"
+    assert faults("title\nsection a 1")[0].starts_with("1:6 title has no value")
+    assert faults("key D\nsection a 1")[0].starts_with("1:6 key needs a note and a scale")
+    assert faults("section a\nkick x")[0].starts_with("1:10 section needs a name and a number of bars")
+}
+
+test "settings outside their limits are refused" {
+    for bad in ["0", "-1", "39.9", "241", "nan", "inf", "1e999", "fast", "99999999999999999999999999"] {
+        assert faults("tempo $bad\nsection a 1") == ["1:7 tempo cannot be '$bad', expected a number from 40 to 240"]
+    }
+    assert faults("swing 80\nsection a 1")[0].starts_with("1:7 swing")
+    assert faults("pump 13\nsection a 1")[0].starts_with("1:6 pump")
+    assert faults("loudness 0\nsection a 1")[0].starts_with("1:10 loudness")
+    assert faults("meter 8/4\nsection a 1")[0].starts_with("1:7 meter cannot be '8/4'")
+    assert faults("space void\nsection a 1")[0].starts_with("1:7 space")
+    assert faults("seed -3\nsection a 1")[0].starts_with("1:6 seed")
+    assert faults("tempo 90 100\nsection a 1")[0].starts_with("1:10 '100' is one word too many")
+    assert faults("tempo 90\ntempo 91\nsection a 1") == ["2:1 tempo is set twice, first on line 1"]
+    assert faults("section a 1\ntempo 90")[0].starts_with("2:1 tempo belongs at the top")
+}
+
+test "a name that is nearly right gets a suggestion" {
+    assert track_fault("kik x") == "2:1 there is no instrument called 'kik'. Did you mean 'kick'?"
+    assert faults("tmepo 90")[0].ends_with("Did you mean 'tempo'?")
+    assert faults("section verse 1\nplay vrese")[0].ends_with("Did you mean 'verse'?")
+    assert track_fault("theremin x").contains("expected one of: kick snare")
+}
+
+test "a track before the first section is told where to go" {
+    assert faults("bass-:3 1...\nsection a 1")[0].starts_with("1:1 bass-:3 belongs inside a section")
+}
+
+test "patterns must fill their bars" {
+    assert track_fault("kick x...x..") == "2:13 this pattern has 7 steps, expected 16 for each bar"
+    assert track_fault("kick x... | x...") == "2:11 this bar has 4 steps, expected 16"
+    assert track_fault("kick ................|x") == "2:24 this bar has 1 step, expected 16"
+    assert track_fault("kick") == "2:5 this track has no steps, expected a pattern such as x...x...x...x..."
+    assert track_fault("kick x............... x............... x...............") == "2:56 this pattern lasts 3 bars, but the section has only 2"
+    let three = "x..............."
+    assert faults("section a 4\nkick $three $three $three")[0].ends_with("a pattern of 3 bars will not repeat evenly in 4 bars")
+    // A short pattern repeats inside the bar.
+    assert parse("section a 2\nkick x...")?.sections[0].tracks[0].steps == "x..."
+}
+
+test "a hold needs a note to hold" {
+    assert track_fault("chip ~1..") == "2:6 ~ holds the note before it, and there is none here"
+    assert track_fault("chip 1.~.").starts_with("2:8 ~ holds")
+    assert track_fault("kick x~..").starts_with("2:7 '~' is not a step for kick")
+}
+
+test "levels and octaves are checked" {
+    assert track_fault("bass:0 1").starts_with("2:5 ':0' is not a level")
+    assert track_fault("bass:2>10 1").starts_with("2:5 ':2>10' is not a level")
+    assert track_fault("bass+++ 1").starts_with("2:5 that is too far")
+    assert track_fault("kick+ x") == "2:5 kick has no octave to move"
+}
+
+test "a | line with nothing to carry on is a fault, but not after a broken track" {
+    assert faults("section a 1\n| x...") == ["2:1 a line starting with | carries on the track above it, and there is none"]
+    assert faults("section a 1\nkik x...\n | x...").len() == 1
+}
+
+test "a broken section header does not blame the tracks under it" {
+    let long = "x..............."
+    assert faults("section a lots\nkick $long $long $long").len() == 1
+}
+
+test "songs have an end" {
+    assert faults("")[0].starts_with("1:1 the song has no sections")
+    assert faults("# only a comment\n\n")[0].contains("the song has no sections")
+    assert faults("section a 0")[0].starts_with("1:11 a section cannot last '0' bars")
+    assert faults("section a 65")[0].contains("expected a whole number from 1 to 64")
+    assert faults("section a 1\nsection a 1")[0] == "2:9 there is already a section called 'a', on line 1"
+    // 64 bars at 40 bpm last 6:24.
+    assert faults("tempo 40\nsection a 64")[0] == "2:9 the song passes 6:00 here, which is as long as it may be"
+    assert faults("section a 64\nplay a a a a a a a a a a a a a a a a").len() == 1
+    let many = "play${std.text.repeat(" a", 257)}"
+    assert faults("tempo 240\nsection a 1\n$many")[0].contains("too many sections to play, expected at most 256")
+    let tracks = std.text.repeat("kick x\n", 25)
+    assert faults("section a 1\n$tracks")[0].starts_with("26:1 too many tracks")
+    let sections = std.text.join(["section s$i 1" for i in 0..65], "\n")
+    assert faults(sections)[0].starts_with("65:1 too many sections")
+}
+
+test "a hopeless file gives a handful of faults, in order, without control characters" {
+    let junk = std.text.repeat("\x1b[31m\x07 \x00\n", 500)
+    let all = faults(junk)
+    assert all.len() == MAX_FAULTS
+    assert all[0].starts_with("1:1 ") && all[1].starts_with("2:1 ")
+    for f in all { for c in f.chars() { assert c >= 32 } }
+    let endless = faults(std.text.repeat("a", 100_000))[0].clone()
+    assert endless.len() < 300
+}

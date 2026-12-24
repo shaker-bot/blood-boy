@@ -1,0 +1,121 @@
+/// What pulse prints: faults that point at the mistake, and a picture of the finished song.
+namespace pulse
+
+const WAVE_COLUMNS: u64 = 72
+const BLOCKS: [str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+/// Longest piece of a line shown with a fault.
+const EXCERPT: u64 = 88
+
+/// Escape codes, or nothing when colour is off.
+@derive(Copy)
+pub struct Ink { pub on: bool }
+
+pub fn Ink.red(k: Ink, s: str) -> str { k.paint("38;5;203", s) }
+pub fn Ink.grey(k: Ink, s: str) -> str { k.paint("38;5;245", s) }
+pub fn Ink.bold(k: Ink, s: str) -> str { k.paint("1", s) }
+priv fn Ink.paint(k: Ink, code: str, s: str) -> str { if k.on { "\x1b[${code}m$s\x1b[0m" } else { s.clone() } }
+
+/// The faulty line with a caret under the column. Long lines are cut to the part that matters.
+priv fn excerpt(line: str, col: u64, ink: Ink) -> str {
+    let chars = [c for c in printable(line).chars()]
+    let from = if col > EXCERPT { col - EXCERPT / 2 } else { 0 }
+    let shown = ""
+    for i in from..std.num.min(chars.len(), from + EXCERPT) { shown.push(std.text.from_scalar(chars[i])) }
+    let gap = std.text.repeat(" ", std.num.max(col, 1) - 1 - from)
+    "    $shown\n    $gap${ink.red("^")}\n"
+}
+
+/// `song.pulse:12:23: what is wrong`, the line itself, and a caret, for every fault.
+pub fn show_faults(path: str, source: str, faults: Vec<Fault>, ink: Ink) -> str {
+    let lines = source.lines()
+    let out = ""
+    for f in faults {
+        out.push("${ink.bold("${printable(path)}:${f.line}:${f.col}:")} ${f.text}\n")
+        if f.line >= 1 && f.line <= lines.len() { out.push(excerpt(lines[f.line - 1], f.col, ink)) }
+    }
+    out
+}
+
+pub fn Song.tempo_text(s: Song) -> str {
+    let whole = s.tempo == s.tempo.floor()
+    "${std.text.fmt_f64_fixed(s.tempo, if whole { 0 } else { 1 })} bpm"
+}
+
+pub fn Song.headline(s: Song) -> str {
+    let meter = if s.beats == 4 { "" } else { ", ${s.beats}/4" }
+    "${s.key_name}, ${s.tempo_text()}$meter, ${plural(s.bars(), "bar")}"
+}
+
+/// Loudness over time as a row of blocks, the tallest being the loudest moment.
+pub fn wave(buf: audio.Buffer, columns: u64) -> str {
+    let frames = buf.frames()
+    let levels: Vec<f64> = []
+    let top: f64 = 0.0
+    // The ear hardly hears the deepest bass, so follow it and take it out.
+    let deep: f64 = 0.0
+    for c in 0..columns {
+        let from = frames * c / columns
+        let to = frames * (c + 1) / columns
+        let sum: f64 = 0.0
+        for i in from..to {
+            let mid = (buf.samples[i * 2] + buf.samples[i * 2 + 1]).to_f64() * 0.5
+            deep += 0.02 * (mid - deep)
+            sum += (mid - deep) * (mid - deep)
+        }
+        let level = if to > from { std.f64.sqrt(sum / (to - from).to_f64()) } else { 0.0 }
+        top = std.num.max(top, level)
+        levels.push(level)
+    }
+    let out = ""
+    for level in levels {
+        let height = if top > 0.0 { (level / top * 7.99).to_u64() } else { 0 }
+        out.push(BLOCKS[height])
+    }
+    out
+}
+
+/// Section names under the picture, each starting where its section does and cut to fit.
+pub fn landmarks(s: Song, columns: u64) -> str {
+    let starts: Vec<u64> = []
+    let first: u64 = 0
+    for index in s.play {
+        starts.push(first * s.steps_per_bar() * s.groove().grid.step_ns() * columns / s.length_ns())
+        first += s.sections[index].bars
+    }
+    starts.push(columns)
+    let out = ""
+    let used: u64 = 0
+    for i in 0..s.play.len() {
+        let room = starts[i + 1] - starts[i]
+        if room < 2 { continue }
+        let name = [c for c in s.sections[s.play[i]].name.chars()]
+        out.push(std.text.repeat(" ", starts[i] - used))
+        used = starts[i] + std.num.min(name.len(), room - 1)
+        for k in 0..used - starts[i] { out.push(std.text.from_scalar(name[k])) }
+    }
+    out
+}
+
+/// A decibel figure, or "silent" for a song that plays nothing.
+priv fn decibels(x: f32, unit: str) -> str {
+    if x <= -100.0 { "silent" } else { "${std.text.fmt_f32_fixed(x, 1)} $unit" }
+}
+
+pub fn show_summary(s: Song, buf: audio.Buffer, took_ns: u64, path: str, ink: Ink) -> str {
+    let stats = audio.measure_lufs(buf.samples, buf.sample_rate)
+    let took = std.text.fmt_f64_fixed(took_ns.to_f64() / 1.0e9, 1)
+    """
+
+      ${ink.red("♥")} ${ink.bold(s.title)}
+        ${ink.grey(s.headline())}
+
+        ${ink.red(wave(buf, WAVE_COLUMNS))}
+        ${ink.grey(landmarks(s, WAVE_COLUMNS))}
+
+        length    ${clock(s.length_ns())}
+        loudness  ${decibels(stats.integrated_lufs, "LUFS")}
+        peak      ${decibels(stats.true_peak_dbtp, "dBTP")}
+        rendered  in $took s, to ${printable(path)}
+
+    """
+}

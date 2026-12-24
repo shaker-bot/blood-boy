@@ -1,0 +1,440 @@
+namespace platelet
+
+const W: u64 = 61
+const H: u64 = 50
+
+/// An empty test world, 61 by 50 with its rim. Column 30 is the exact middle.
+priv fn empty() -> Vec<Cell> {
+    let cells = Vec.filled<Cell>(W * H, Cell {})
+    clear(mut cells, W)
+    cells
+}
+
+priv fn fill(mut cells: [Cell], x0: u64, y0: u64, x1: u64, y1: u64, kind: Kind) {
+    let rng = Rng.at(5, 5)
+    for y in y0..y1 {
+        for x in x0..x1 { cells[y * W + x] = Cell.new(kind, rng.next()) }
+    }
+}
+
+priv fn run(mut cells: [Cell], seed: u32, ticks: u32) {
+    for t in 0..ticks { step(mut cells, W, seed, t) }
+}
+
+priv fn kinds(cells: [Cell]) -> Vec<Kind> { [c.kind for c in cells] }
+
+/// The first row, from the top, that holds this kind in this column. `H` if there is none.
+priv fn top(cells: [Cell], x: u64, kind: Kind) -> u64 {
+    for y in 0..H {
+        if cells[y * W + x].kind == kind { return y }
+    }
+    H
+}
+
+priv fn rim_is_whole(cells: [Cell], width: u64) -> bool {
+    let walls: u64 = 2 * width + 2 * (cells.len() / width) - 4
+    for x in 0..width {
+        if !(cells[x].kind is .Wall) || !(cells[cells.len() - 1 - x].kind is .Wall) { return false }
+    }
+    for y in 0..cells.len() / width {
+        if !(cells[y * width].kind is .Wall) || !(cells[y * width + width - 1].kind is .Wall) { return false }
+    }
+    count(cells, .Wall) == walls
+}
+
+test "sand, stone, wood, glass and oil never appear or vanish by themselves" {
+    let cells = empty()
+    fill(mut cells, 5, 5, 40, 15, .Sand)
+    fill(mut cells, 10, 25, 30, 28, .Stone)
+    fill(mut cells, 35, 30, 50, 32, .Wood)
+    fill(mut cells, 2, 35, 20, 36, .Glass)
+    fill(mut cells, 41, 5, 55, 15, .Oil)
+    fill(mut cells, 41, 16, 55, 22, .Water)
+    for t in 0..1500u32 {
+        step(mut cells, W, 3, t)
+        assert count(cells, .Sand) == 350
+        assert count(cells, .Stone) == 60
+        assert count(cells, .Wood) == 30
+        assert count(cells, .Glass) == 18
+        assert count(cells, .Oil) == 140
+        assert count(cells, .Water) == 84
+    }
+}
+
+test "sand comes to rest in a heap no steeper than 45 degrees" {
+    let cells = empty()
+    fill(mut cells, 28, 1, 33, 45, .Sand)
+    run(mut cells, 9, 400)
+    let rested = kinds(cells)
+    run(mut cells, 10, 200)
+    assert kinds(cells) == rested
+    for x in 1..W - 2 {
+        let a = top(cells, x, .Sand)
+        let b = top(cells, x + 1, .Sand)
+        assert std.num.max(a, b) - std.num.min(a, b) <= 1 || std.num.max(a, b) == H
+        // Nothing hangs in the air: below the top grain it is sand all the way down.
+        for y in a..H - 1 { assert cells[y * W + x].kind is .Sand }
+    }
+}
+
+test "a grain falls one row on every tick, from the first" {
+    for from in 0..2u32 {
+        let cells = empty()
+        fill(mut cells, 30, 5, 31, 6, .Sand)
+        for t in 0..10u32 {
+            step(mut cells, W, 1, from + t)
+            assert top(cells, 30, .Sand) == 6 + t.to_u64()
+        }
+    }
+}
+
+test "water finds its own level" {
+    let cells = empty()
+    fill(mut cells, 1, 10, 13, 49, .Water)
+    run(mut cells, 4, 3000)
+    // 468 cells over 59 columns is 7.9 deep.
+    for x in 1..W - 1 {
+        let depth = H - 1 - top(cells, x, .Water)
+        assert depth >= 7 && depth <= 9
+    }
+}
+
+/// Drops a column of `kind`, one cell wide, in the exact middle of the world, many times over.
+/// Returns how far to the right of the middle it ends up on average, and the standard error.
+priv fn drift(kind: Kind, from: u64, ticks: u32) -> (f64, f64) {
+    let seeds: u32 = 1000
+    let sum: f64 = 0.0
+    let squares: f64 = 0.0
+    for seed in 0..seeds {
+        let cells = empty()
+        let rng = Rng.at(seed, 77)
+        for y in from..from + 20 { cells[y * W + 30] = Cell.new(kind, rng.next()) }
+        run(mut cells, seed, ticks)
+        let at: f64 = 0.0
+        let n: f64 = 0.0
+        for i in 0..cells.len() {
+            if cells[i].kind == kind {
+                at += (i % W).to_f64() - 30.0
+                n += 1.0
+            }
+        }
+        sum += at / n
+        squares += (at / n) * (at / n)
+    }
+    let n = seeds.to_f64()
+    let mean = sum / n
+    (mean, ((squares / n - mean * mean) / n).sqrt())
+}
+
+test "nothing drifts to one side, averaged over 1000 worlds" {
+    // Stopped early, before the side walls can even things out.
+    for (kind, from, ticks) in [
+        (Kind.Sand, 10u64, 80u32), (.Ash, 10, 80), (.Water, 29, 20), (.Oil, 29, 20),
+        (.Acid, 29, 20), (.Blood, 29, 40), (.Lava, 29, 60), (.Smoke, 28, 30),
+    ] {
+        let (mean, error) = drift(kind, from, ticks)
+        assert error > 0.0
+        assert mean.abs() < 4.0 * error
+    }
+}
+
+test "the same seed gives the same world, and another seed another" {
+    let a = build(.Cabin, 120, 90, 8)
+    let b = build(.Cabin, 120, 90, 8)
+    let c = build(.Cabin, 120, 90, 8)
+    for t in 0..400u32 {
+        step(mut a, 120, 42, t)
+        step(mut b, 120, 42, t)
+        step(mut c, 120, 43, t)
+    }
+    assert a == b
+    assert a != c
+}
+
+test "heavy sinks and light floats" {
+    let cells = empty()
+    // Four liquids and a powder, stacked the wrong way up in a narrow shaft.
+    fill(mut cells, 10, 1, 11, 49, .Stone)
+    fill(mut cells, 16, 1, 17, 49, .Stone)
+    for (i, kind) in [(0u64, Kind.Sand), (1, .Blood), (2, .Water), (3, .Ash), (4, .Oil)] {
+        fill(mut cells, 11, 20 + i * 5, 16, 25 + i * 5, kind)
+    }
+    run(mut cells, 6, 6000)
+    let order = [top(cells, 13, k) for k in [Kind.Oil, .Ash, .Water, .Sand]]
+    assert order[0] < order[1] && order[1] < order[2] && order[2] < order[3]
+    assert count(cells, .Sand) == 25 && count(cells, .Oil) == 25 && count(cells, .Ash) == 25
+    // Blood in water may not clot: nothing here touches air but the oil.
+    assert count(cells, .Blood) == 25 && count(cells, .Water) == 25
+}
+
+test "a diagonal line one cell thick holds water" {
+    let cells = empty()
+    for i in 0..20u64 {
+        fill(mut cells, 10 + i, 10 + i, 11 + i, 11 + i, .Stone)
+        fill(mut cells, 49 - i, 10 + i, 50 - i, 11 + i, .Stone)
+    }
+    fill(mut cells, 26, 12, 34, 20, .Water)
+    run(mut cells, 2, 1500)
+    assert count(cells, .Water) == 64
+    for x in 1..W - 1 {
+        for y in 30..H - 1 { assert !(cells[y * W + x].kind is .Water) }
+    }
+}
+
+test "blood clots in the open, and stays liquid where no air reaches it" {
+    let cells = empty()
+    fill(mut cells, 1, 40, 60, 49, .Blood)
+    run(mut cells, 1, 4000)
+    // A crust one or two cells deep over a pool that still runs.
+    assert count(cells, .Blood) + count(cells, .Scab) == 531
+    assert count(cells, .Scab) >= 59
+    assert count(cells, .Blood) > 350
+    for x in 1..W - 1 { assert cells[48 * W + x].kind is .Blood }
+
+    let sealed = empty()
+    fill(mut sealed, 20, 20, 30, 30, .Glass)
+    fill(mut sealed, 21, 21, 29, 29, .Blood)
+    run(mut sealed, 1, 4000)
+    assert count(sealed, .Blood) == 64 && count(sealed, .Scab) == 0
+}
+
+test "a scab soaks off in water" {
+    let cells = empty()
+    fill(mut cells, 1, 48, 60, 49, .Scab)
+    fill(mut cells, 1, 38, 60, 48, .Water)
+    run(mut cells, 1, 20000)
+    assert count(cells, .Scab) == 0
+    assert count(cells, .Blood) == 59
+}
+
+/// Runs a box, 20 by 10, of `a` on top of `b` for a while.
+priv fn meet(a: Kind, b: Kind, ticks: u32) -> Vec<Cell> {
+    let cells = empty()
+    fill(mut cells, 19, 20, 20, 49, .Glass)
+    fill(mut cells, 40, 20, 41, 49, .Glass)
+    fill(mut cells, 20, 29, 40, 39, a)
+    fill(mut cells, 20, 39, 40, 49, b)
+    run(mut cells, 11, ticks)
+    cells
+}
+
+test "lava and water make stone and steam, one of each" {
+    let cells = meet(.Lava, .Water, 200)
+    let stone = count(cells, .Stone)
+    assert stone > 0
+    assert count(cells, .Lava) + stone == 200
+    assert count(cells, .Water) + count(cells, .Steam) == 200
+}
+
+test "steam rains back down as the same amount of water" {
+    let cells = empty()
+    fill(mut cells, 10, 30, 30, 40, .Steam)
+    run(mut cells, 5, 2000)
+    assert count(cells, .Steam) == 0
+    assert count(cells, .Water) == 200
+}
+
+test "lava melts sand into glass" {
+    let walls = count(meet(.Lava, .Sand, 0), .Glass)
+    let cells = meet(.Lava, .Sand, 2000)
+    let melted = count(cells, .Glass) - walls
+    assert melted > 0
+    assert count(cells, .Sand) + melted == 200
+    assert count(cells, .Lava) == 200
+}
+
+test "acid eats about three times its own weight of stone, then it is gone" {
+    let cells = empty()
+    fill(mut cells, 1, 20, 60, 49, .Stone)
+    fill(mut cells, 20, 18, 40, 20, .Acid)
+    run(mut cells, 11, 12000)
+    assert count(cells, .Acid) == 0
+    let eaten = 59 * 29 - count(cells, .Stone)
+    assert eaten > 80 && eaten < 160
+}
+
+test "glass holds acid" {
+    let cells = meet(.Acid, .Glass, 6000)
+    assert count(cells, .Acid) == 200
+}
+
+test "a wooden beam burns end to end and leaves ash" {
+    let cells = empty()
+    fill(mut cells, 1, 48, 60, 49, .Stone)
+    fill(mut cells, 10, 46, 50, 48, .Wood)
+    let rng = Rng.at(1, 1)
+    paint(mut cells, W, Stroke { x0: 10, y0: 46, x1: 10, y1: 46, radius: 1 }, .Fire, mut rng)
+    assert count(cells, .Ember) > 0
+    run(mut cells, 3, 12000)
+    assert count(cells, .Wood) == 0 && count(cells, .Ember) == 0 && count(cells, .Fire) == 0
+    let ash = count(cells, .Ash)
+    assert ash > 10 && ash < 50
+}
+
+test "water puts a burning beam out" {
+    let cells = empty()
+    fill(mut cells, 1, 44, 60, 49, .Ember)
+    fill(mut cells, 1, 20, 60, 44, .Water)
+    run(mut cells, 3, 1500)
+    assert count(cells, .Ember) == 0
+    assert count(cells, .Wood) > 50
+}
+
+test "a few sparks burn a whole tank of oil, but for a drop or two" {
+    for seed in 0..20u32 {
+        let cells = meet(.Air, .Oil, 0)
+        let rng = Rng.at(seed, 1)
+        paint(mut cells, W, Stroke { x0: 30, y0: 39, x1: 30, y1: 39, radius: 1 }, .Fire, mut rng)
+        run(mut cells, seed, 3000)
+        assert count(cells, .Oil) < 10 && count(cells, .Fire) == 0
+    }
+}
+
+test "a plant grows one leaf for every cell it drinks, and blood makes it red" {
+    for (drink, red) in [(Kind.Water, 0u8), (.Blood, 1)] {
+        let cells = empty()
+        fill(mut cells, 1, 47, 60, 49, drink)
+        fill(mut cells, 30, 47, 31, 48, .Plant)
+        run(mut cells, 4, 400)
+        let grown = count(cells, .Plant) - 1
+        assert grown > 5
+        assert count(cells, drink) == 117 - grown
+        for c in cells {
+            if c.kind is .Plant { assert c.life == red || c.shade == cells[47 * W + 30].shade }
+        }
+    }
+}
+
+test "painting outside the world changes nothing, however far out" {
+    let rng = Rng.at(1, 2)
+    let cells = empty()
+    let before = cells.clone()
+    let far = std.i32.MAX
+    for s in [
+        Stroke { x0: -50, y0: -50, x1: -20, y1: 90, radius: 4 },
+        Stroke { x0: 200, y0: 10, x1: 400, y1: 10, radius: 30 },
+        Stroke { x0: far, y0: far, x1: far, y1: far, radius: std.u32.MAX / 2 - 100 },
+        Stroke { x0: -far, y0: -far, x1: -far, y1: far, radius: 16 },
+    ] {
+        paint(mut cells, W, s, .Stone, mut rng)
+        paint(mut cells, W, s, .Sand, mut rng)
+    }
+    assert cells == before
+}
+
+test "a stroke that runs off the edge paints the part inside and spares the rim" {
+    let rng = Rng.at(1, 2)
+    let cells = empty()
+    paint(mut cells, W, Stroke { x0: -1000, y0: 20, x1: 1000, y1: 20, radius: 0 }, .Stone, mut rng)
+    assert count(cells, .Stone) == W - 2
+    paint(mut cells, W, Stroke { x0: 0, y0: 0, x1: 60, y1: 49, radius: std.u32.MAX }, .Air, mut rng)
+    assert count(cells, .Stone) == 0
+    assert rim_is_whole(cells, W)
+    page_paint(mut cells, 61, -5, -5, 70, 70, 3, 99, 1)
+    page_paint(mut cells, 61, -5, -5, 70, 70, 3, 17, 1)
+    assert count(cells, .Air) == (W - 2) * (H - 2)
+}
+
+test "poured sand lands around stone, the eraser removes both" {
+    let rng = Rng.at(1, 2)
+    let cells = empty()
+    fill(mut cells, 20, 20, 40, 21, .Stone)
+    let s = Stroke { x0: 20, y0: 20, x1: 39, y1: 20, radius: 3 }
+    for _ in 0..30 { paint(mut cells, W, s, .Sand, mut rng) }
+    assert count(cells, .Stone) == 20
+    assert count(cells, .Sand) > 100
+    paint(mut cells, W, s, .Air, mut rng)
+    assert count(cells, .Stone) == 0 && count(cells, .Sand) == 0
+}
+
+test "turning the world over twice puts everything back" {
+    let cells = build(.Garden, 90, 70, 3)
+    let before = cells.clone()
+    flip(mut cells)
+    assert cells != before
+    assert rim_is_whole(cells, 90)
+    flip(mut cells)
+    assert cells == before
+}
+
+test "the hourglass runs out, spills nothing, and runs again when turned over" {
+    let cells = build(.Hourglass, 120, 120, 5)
+    let sand = count(cells, .Sand)
+    for turn in 0..2u32 {
+        for t in 0..4000u32 { step(mut cells, 120, turn, t) }
+        let fallen: u64 = 0
+        for i in cells.len() / 2..cells.len() {
+            if cells[i].kind is .Sand { fallen += 1 }
+        }
+        assert fallen == sand
+        flip(mut cells)
+    }
+}
+
+test "every scene fits every shape of window, and a long run leaves the rim whole" {
+    for scene in SCENES {
+        for (w, h) in [(40u64, 40u64), (41, 300), (300, 41), (178, 237), (333, 200)] {
+            let cells = build(scene, w, h, 1)
+            assert cells.len() == w * h
+            assert count(cells, .Air) < (w - 2) * (h - 2)
+            for t in 0..60u32 { step(mut cells, w, 1, t) }
+            assert rim_is_whole(cells, w)
+        }
+    }
+}
+
+test "scribbling with every material at once never breaks the world" {
+    for seed in 0..12u32 {
+        let cells = empty()
+        let rng = Rng.at(seed, 1)
+        for t in 0..600u32 {
+            if t % 3 == 0 {
+                page_paint(
+                    mut cells, 61,
+                    (rng.next() % 70).to_i32() - 5, (rng.next() % 60).to_i32() - 5,
+                    (rng.next() % 70).to_i32() - 5, (rng.next() % 60).to_i32() - 5,
+                    rng.next() % 4, rng.next() % 16, rng.next(),
+                )
+            }
+            if t % 97 == 0 { page_flip(mut cells) }
+            page_step(mut cells, 61, seed, t)
+        }
+        assert rim_is_whole(cells, W)
+    }
+}
+
+test "every pixel is opaque, and only fire lights the glow" {
+    let cells = empty()
+    fill(mut cells, 5, 5, 20, 20, .Sand)
+    let pixels = Vec.filled<u32>(W * H, 0)
+    render(cells, W, mut pixels, 0)
+    for p in pixels { assert p >> 24 == 255 }
+    // Sand is red over green over blue. Pixels are stored blue, green, red from the top byte down.
+    let p = pixels[10 * W + 10]
+    assert (p & 255) > (p >> 8 & 255) && (p >> 8 & 255) > (p >> 16 & 255)
+
+    // 61 by 50 cells is 8 by 7 squares, plus one all the way round.
+    let light = Vec.filled<u32>(10 * 9, 0)
+    glow(cells, W, mut light)
+    for l in light { assert l == 0xff000000 }
+    fill(mut cells, 40, 24, 48, 32, .Fire)
+    glow(cells, W, mut light)
+    assert (light[4 * 10 + 6] & 255) > 100
+    assert light[0] == 0xff000000 && light[4 * 10 + 1] == 0xff000000
+}
+
+test "the finished page has no blanks and asks for nothing from outside" {
+    provide { std.sys.Host } {
+        let page = assemble(
+            std.sys.Fs.read_text("platelet/web/page.html")?,
+            std.sys.Fs.read_text("platelet/web/style.css")?,
+            std.sys.Fs.read_text("platelet/web/page.js")?,
+            b"\0asm",
+        )
+        assert !page.contains("{{") && !page.contains("}}")
+        assert page.contains(">AGFzbQ==</script>")
+        assert page.split("class=\"tube\"").len() == 17
+        for name in ["Leak", "Hourglass", "Volcano", "Cabin fire", "Garden"] { assert page.contains(">$name</button>") }
+        for outside in [" src=", "fetch(", "@import", "url(", "https:"] { assert !page.contains(outside) }
+    }
+}

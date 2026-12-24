@@ -1,0 +1,498 @@
+/// Turns tokens into a tree. Every refusal says what was expected, in words.
+namespace ichor
+
+/// Words from other languages, and what to do here instead.
+const FOREIGN: [(str, str); 16] = [
+    ("while", "to loop, use `each`, `map` or `fold` over a `range`, or a function that calls itself"),
+    ("for", "to loop, use `each`, `map` or `fold` over a `range`, or a function that calls itself"),
+    ("return", "a function gives back its last line, so just write the value"),
+    ("fn", "write `let name(a, b) = ...`, or `(a, b) -> ...` without a name"),
+    ("func", "write `let name(a, b) = ...`, or `(a, b) -> ...` without a name"),
+    ("def", "write `let name(a, b) = ...`, or `(a, b) -> ...` without a name"),
+    ("function", "write `let name(a, b) = ...`, or `(a, b) -> ...` without a name"),
+    ("lambda", "write `x -> x + 1`"),
+    ("var", "write `let`"),
+    ("const", "write `let`"),
+    ("mut", "values never change here; give the new value a new name"),
+    ("elif", "write `else if`"),
+    ("then", "write `if test { ... } else { ... }`"),
+    ("switch", "write `match`"),
+    ("case", "write `match value { pattern => result }`"),
+    ("import", "everything ichor has is already here; try `:help` in the REPL"),
+]
+
+priv struct Parser {
+    toks: Vec<Lexeme>
+    at: u64 = 0
+    /// Where the statement being read starts.
+    start: u64 = 0
+    /// Inside ( or [ a line break means nothing.
+    loose: bool = false
+    depth: u64 = 0
+    /// The last node that was written in its own parentheses.
+    wrapped: Option<u64> = .None
+    /// Names made so far by the pattern being read.
+    made: Vec<str> = []
+}
+
+/// Parses `text` and adds it to `ast`. Answers the top-level statements.
+pub fn parse(mut ast: Ast, text: str, base: u64) -> Vec<u64> fails { Problem } {
+    let p = Parser { toks: lex(text, base)? }
+    statements(mut ast, mut p, "")?
+}
+
+priv fn peek(p: Parser) -> view Token { p.toks[p.at].token }
+
+priv fn here(p: Parser) -> Span { p.toks[p.at].span }
+
+/// The end of the last token taken.
+priv fn behind(p: Parser) -> u64 { if p.at == 0 { here(p).from } else { p.toks[p.at - 1].span.to } }
+
+/// Whether the next token is this keyword or symbol.
+priv fn sees(p: Parser, mark: str) -> bool { p.toks[p.at].token is .Mark(m) && m == mark }
+
+/// The same, but the token must also be on this line, unless line breaks don't count here.
+priv fn sees_here(p: Parser, mark: str) -> bool { sees(p, mark) && (p.loose || !p.toks[p.at].fresh) }
+
+priv fn next_is(p: Parser, ahead: u64, mark: str) -> bool {
+    p.at + ahead < p.toks.len() && p.toks[p.at + ahead].token is .Mark(m) && m == mark
+}
+
+priv fn take(mut p: Parser, mark: str) -> bool {
+    let found = sees(p, mark)
+    if found { p.at += 1 }
+    found
+}
+
+/// "expected X, but found Y", pointing at Y.
+priv fn wrong(p: Parser, expected: str) -> Problem {
+    if p.at > 0 && p.toks[p.at - 1].token is .Name(word) && foreign(word) is .Some(hint) {
+        return Problem { message: "ichor has no `$word`", span: p.toks[p.at - 1].span, hint }
+    }
+    let end = p.toks[p.at].token is .End
+    // Blame the line that stopped short, not the start of the next one.
+    let short = p.toks[p.at].fresh && p.at != p.start
+    let span = if end || short { Span { from: behind(p), to: behind(p) } } else { here(p) }
+    let found = if end { "the program ends here" } else if short { "the line ends here" } else { "found ${peek(p).says()}" }
+    Problem { message: "expected $expected, but $found", span, unfinished: end }
+}
+
+priv fn foreign(word: str) -> Option<str> {
+    for f in FOREIGN { if f.0 == word { return .Some(f.1.clone()) } }
+    .None
+}
+
+/// Takes the token that closes `open`, or says which bracket is still waiting.
+priv fn close(mut p: Parser, mark: str, open: Span) fails { Problem } {
+    if take(mut p, mark) { return }
+    let e = wrong(p, "`$mark`")
+    if e.unfinished {
+        e.span = open
+        e.label = "opened here"
+        e.message = "nothing closes this bracket"
+        e.hint = "add the missing `$mark`"
+    }
+    fail e
+}
+
+priv fn enter(mut p: Parser) fails { Problem } {
+    p.depth += 1
+    if p.depth > MAX_HEIGHT { fail too_nested(here(p)) }
+}
+
+priv fn too_nested(span: Span) -> Problem {
+    Problem {
+        message: "this is nested more than $MAX_HEIGHT levels deep", span, label: "too deep"
+        hint: "give some of the inner parts a name with `let`"
+    }
+}
+
+/// Adds a node that covers the source from `from` to the last token taken.
+priv fn add(mut ast: Ast, p: Parser, from: u64, move node: Node) -> u64 fails { Problem } {
+    let tallest: u64 = 0
+    for c in node.children() { tallest = std.num.max(tallest, ast.heights[c]) }
+    let span = Span { from, to: std.num.max(from, behind(p)) }
+    if tallest >= MAX_HEIGHT { fail too_nested(span) }
+    ast.nodes.push(node)
+    ast.spans.push(span)
+    ast.heights.push(tallest + 1)
+    ast.nodes.len() - 1
+}
+
+/// Statements up to `closer`, or to the end of the program when it is empty.
+priv fn statements(mut ast: Ast, mut p: Parser, closer: str) -> Vec<u64> fails { Problem } {
+    let out: Vec<u64> = []
+    loop {
+        while take(mut p, ";") {}
+        if peek(p) is .End || closer != "" && sees(p, closer) { return out }
+        out.push(statement(mut ast, mut p)?)
+        let done = peek(p) is .End || sees(p, ";") || p.toks[p.at].fresh || closer != "" && sees(p, closer)
+        if !done { fail stray(p) }
+    }
+}
+
+/// Something is left over after a complete statement.
+priv fn stray(p: Parser) -> Problem {
+    if sees(p, "=") {
+        return Problem {
+            message: "`=` only follows `let`", span: here(p)
+            hint: "write `let name = value` to name something, or `==` to compare"
+        }
+    }
+    if sees(p, "->") {
+        return Problem { message: "a function in the middle of an expression needs parentheses", span: here(p), hint: "write `(x -> ...)`" }
+    }
+    if sees(p, "=>") { return Problem { message: "`=>` only belongs in a `match`", span: here(p), hint: "to make a function, write `->`" } }
+    if sees(p, "..") { return Problem { message: "`..` only belongs inside [ ]", span: here(p), hint: "for the numbers from 1 to 9, write `range(1, 10)`" } }
+    if peek(p) is .Mark(m) && level_of(m) > PIPE {
+        return Problem { message: "`$m` can't follow a pipe", span: here(p), hint: "put the pipe in parentheses: `(xs |> f) $m ...`" }
+    }
+    if peek(p) is .Mark(m) && level_of(m) == COMPARE {
+        return Problem { message: "comparisons don't chain", span: here(p), label: "second comparison", hint: "join two of them: `a < b and b < c`" }
+    }
+    wrong(p, "a new line or `;`")
+}
+
+/// How tightly a symbol binds as an operator, or 0 when it isn't one.
+priv fn level_of(mark: str) -> u64 {
+    for o in OPS { if o.1 == mark { return o.2 } }
+    0
+}
+
+priv fn statement(mut ast: Ast, mut p: Parser) -> u64 fails { Problem } {
+    p.start = p.at
+    if !sees(p, "let") { return expression(mut ast, mut p)? }
+    let from = here(p).from
+    p.at += 1
+    p.made.clear()
+    if peek(p) is .Name(n) && next_is(p, 1, "(") {
+        let name = n.clone()
+        let pattern = pattern(mut ast, mut p)?
+        let start = here(p).from
+        let params = parameters(mut p)?
+        if !take(mut p, "=") { fail wrong(p, "`=` and then what `$name` gives back") }
+        let body = expression(mut ast, mut p)?
+        let value = add(mut ast, p, start, .Function { name, params, body, frame: 0, captures: [] })?
+        return add(mut ast, p, from, .Let { pattern, value })?
+    }
+    if !(peek(p) is .Name(_)) && !sees(p, "[") { fail wrong(p, "a name after `let`") }
+    let pattern = pattern(mut ast, mut p)?
+    if !take(mut p, "=") { fail wrong(p, "`=` and a value") }
+    let value = expression(mut ast, mut p)?
+    // `let f = x -> ...` is the same as `let f(x) = ...`: the function knows its own name.
+    if ast.nodes[pattern] is .Name { name, .. } {
+        let own = name.clone()
+        if ast.nodes[value] is .Function { params, body, .. } {
+            let named = Node.Function { name: own, params: params.clone(), body, frame: 0, captures: [] }
+            ast.nodes[value] = named
+        }
+    }
+    add(mut ast, p, from, .Let { pattern, value })?
+}
+
+/// `(a, b)`
+priv fn parameters(mut p: Parser) -> Vec<str> fails { Problem } {
+    let open = here(p)
+    p.at += 1
+    let out: Vec<str> = []
+    while !sees(p, ")") {
+        let .Name(n) = peek(p) else { fail wrong(p, "a parameter name") }
+        if n != "_" && out.contains(n) { fail twice(n, here(p)) }
+        out.push(n.clone())
+        p.at += 1
+        if !take(mut p, ",") { break }
+    }
+    close(mut p, ")", open)?
+    out
+}
+
+priv fn twice(name: str, span: Span) -> Problem {
+    Problem { message: "`$name` is used twice here", span, label: "second one", hint: "give each value its own name" }
+}
+
+/// Whether the tokens from here read `(a, b) ->`.
+priv fn at_parameters(p: Parser) -> bool {
+    if !sees(p, "(") { return false }
+    let i = p.at + 1
+    while i < p.toks.len() && (p.toks[i].token is .Name(_) || p.toks[i].token is .Mark(m) && m == ",") { i += 1 }
+    let ahead = i - p.at
+    next_is(p, ahead, ")") && next_is(p, ahead + 1, "->")
+}
+
+priv fn expression(mut ast: Ast, mut p: Parser) -> u64 fails { Problem } {
+    let from = here(p).from
+    let single = peek(p) is .Name(_) && next_is(p, 1, "->")
+    if !single && !at_parameters(p) { return binary(mut ast, mut p, 1)? }
+    enter(mut p)?
+    let params: Vec<str> = []
+    if !single { params = parameters(mut p)? }
+    else if peek(p) is .Name(n) { params.push(n.clone()); p.at += 1 }
+    p.at += 1
+    let body = expression(mut ast, mut p)?
+    p.depth -= 1
+    add(mut ast, p, from, .Function { name: "", params, body, frame: 0, captures: [] })?
+}
+
+/// Reads operators that bind at least as tightly as `least`.
+priv fn binary(mut ast: Ast, mut p: Parser, least: u64) -> u64 fails { Problem } {
+    let from = here(p).from
+    enter(mut p)?
+    let left = prefix(mut ast, mut p, least)?
+    let piped = false
+    loop {
+        if sees(p, "|>") && least <= PIPE {
+            p.at += 1
+            left = pipe(mut ast, mut p, from, left)?
+            piped = true
+            continue
+        }
+        let .Some((op, level)) = operator(p) else { break }
+        if level < least { break }
+        // `a + b |> f` pipes the sum, but `a |> f + b` is refused rather than guessed at.
+        if piped && level > PIPE { fail stray(p) }
+        p.at += 1
+        let right = binary(mut ast, mut p, level + 1)?
+        left = add(mut ast, p, from, .Binary { op, left, right })?
+        // Comparisons don't chain, so stop here and let the caller complain.
+        if level == COMPARE && operator(p) is .Some((_, COMPARE)) { fail stray(p) }
+    }
+    p.depth -= 1
+    left
+}
+
+priv fn operator(p: Parser) -> Option<(Op, u64)> {
+    let .Mark(m) = peek(p) else { return .None }
+    // On a new line, `-` starts something new.
+    if m == "-" && !sees_here(p, "-") { return .None }
+    for o in OPS { if o.1 == m { return .Some((o.0, o.2)) } }
+    .None
+}
+
+/// The function on the right of `|>`. `x |> f(a)` means `f(x, a)`.
+priv fn pipe(mut ast: Ast, mut p: Parser, from: u64, left: u64) -> u64 fails { Problem } {
+    let right = postfix(mut ast, mut p)?
+    if p.wrapped != .Some(right) && ast.nodes[right] is .Call { func, args, piped: false } {
+        let all: Vec<u64> = [left]
+        all.append_copy(args)
+        let whole = Node.Call { func, args: all, piped: true }
+        return add(mut ast, p, from, whole)?
+    }
+    add(mut ast, p, from, .Call { func: right, args: [left], piped: true })?
+}
+
+priv fn prefix(mut ast: Ast, mut p: Parser, least: u64) -> u64 fails { Problem } {
+    let from = here(p).from
+    if sees(p, "not") {
+        if least > NOT { fail Problem { message: "`not` needs parentheses here", span: here(p), hint: "write `(not ...)`" } }
+        p.at += 1
+        let of = binary(mut ast, mut p, NOT)?
+        return add(mut ast, p, from, .Not { of })?
+    }
+    if !sees(p, "-") { return postfix(mut ast, mut p)? }
+    p.at += 1
+    if peek(p) is .Number(n) && !calls_next(p) {
+        p.at += 1
+        // Written this way round because 9223372036854775808 only fits once it is negative.
+        let value = if n == BIGGEST { std.i64.MIN } else { - n.to_i64() }
+        return add(mut ast, p, from, .Number(value))?
+    }
+    enter(mut p)?
+    let of = prefix(mut ast, mut p, NEGATE)?
+    p.depth -= 1
+    add(mut ast, p, from, .Negate { of })?
+}
+
+/// Whether the token after next opens a call or an index, as in `-2(x)`.
+priv fn calls_next(p: Parser) -> bool {
+    (next_is(p, 1, "(") || next_is(p, 1, "[")) && (p.loose || !p.toks[p.at + 1].fresh)
+}
+
+/// Something with any number of `(...)` and `[...]` after it.
+priv fn postfix(mut ast: Ast, mut p: Parser) -> u64 fails { Problem } {
+    let from = here(p).from
+    let left = primary(mut ast, mut p)?
+    loop {
+        let open = here(p)
+        if sees_here(p, "(") {
+            let args = items(mut ast, mut p, ")", false)?
+            left = add(mut ast, p, from, .Call { func: left, args, piped: false })?
+        } else if sees_here(p, "[") {
+            let loose = std.mem.replace(mut p.loose, true)
+            p.at += 1
+            let at = expression(mut ast, mut p)?
+            close(mut p, "]", open)?
+            p.loose = loose
+            left = add(mut ast, p, from, .Index { of: left, at })?
+        } else { return left }
+    }
+}
+
+/// Comma-separated expressions between brackets. `rest` allows `..xs` among them.
+priv fn items(mut ast: Ast, mut p: Parser, closer: str, rest: bool) -> Vec<u64> fails { Problem } {
+    let open = here(p)
+    let loose = std.mem.replace(mut p.loose, true)
+    p.at += 1
+    let out: Vec<u64> = []
+    while !sees(p, closer) && !(peek(p) is .End) {
+        let from = here(p).from
+        if rest && take(mut p, "..") {
+            let of = expression(mut ast, mut p)?
+            out.push(add(mut ast, p, from, .Rest { of })?)
+        } else { out.push(expression(mut ast, mut p)?) }
+        if sees(p, closer) || peek(p) is .End { break }
+        if !take(mut p, ",") { fail wrong(p, "`,` or `$closer`") }
+    }
+    close(mut p, closer, open)?
+    p.loose = loose
+    out
+}
+
+priv fn primary(mut ast: Ast, mut p: Parser) -> u64 fails { Problem } {
+    let from = here(p).from
+    match peek(p) {
+        .Number(n) => {
+            if n == BIGGEST { fail too_big(here(p)) }
+            p.at += 1
+            return add(mut ast, p, from, .Number(n.to_i64()))?
+        }
+        .Text(t) => { let text = t.clone(); p.at += 1; return add(mut ast, p, from, .Text(text))? }
+        .Open(t) => { let first = t.clone(); return blend(mut ast, mut p, first)? }
+        .Name(n) => {
+            let name = n.clone()
+            p.at += 1
+            return add(mut ast, p, from, .Name { name, place: .Unknown })?
+        }
+        _ => ()
+    }
+    if take(mut p, "true") { return add(mut ast, p, from, .Truth(true))? }
+    if take(mut p, "false") { return add(mut ast, p, from, .Truth(false))? }
+    if take(mut p, "nothing") { return add(mut ast, p, from, .Nothing)? }
+    if sees(p, "[") { let all = items(mut ast, mut p, "]", true)?; return add(mut ast, p, from, .List { items: all })? }
+    if sees(p, "if") { return condition(mut ast, mut p)? }
+    if sees(p, "match") { return choice(mut ast, mut p)? }
+    if sees(p, "{") { return block(mut ast, mut p)? }
+    if sees(p, "(") {
+        let open = here(p)
+        let loose = std.mem.replace(mut p.loose, true)
+        p.at += 1
+        let inner = expression(mut ast, mut p)?
+        if sees(p, ",") { fail Problem { message: "ichor has no tuples", span: here(p), hint: "use a list: `[a, b]`" } }
+        if !sees(p, ")") && !(peek(p) is .End) { fail stray(p) }
+        close(mut p, ")", open)?
+        p.loose = loose
+        p.wrapped = .Some(inner)
+        return inner
+    }
+    if sees(p, "let") && !p.toks[p.at].fresh {
+        fail Problem { message: "`let` can only start a line", span: here(p), hint: "put it on its own line, or inside { }" }
+    }
+    fail wrong(p, "a value")
+}
+
+/// `"a{x}b"`
+priv fn blend(mut ast: Ast, mut p: Parser, move first: str) -> u64 fails { Problem } {
+    let from = here(p).from
+    let loose = std.mem.replace(mut p.loose, true)
+    let pieces: Vec<str> = [first]
+    let holes: Vec<u64> = []
+    p.at += 1
+    loop {
+        if peek(p) is .Middle(_) | .Close(_) {
+            fail Problem { message: "this hole is empty", span: here(p), hint: "put a value inside { }, or write \\{ for a plain brace" }
+        }
+        holes.push(expression(mut ast, mut p)?)
+        let last = peek(p) is .Close(_)
+        match peek(p) {
+            .Middle(t) | .Close(t) => pieces.push(t.clone())
+            _ => { fail wrong(p, "`}` to close the hole") }
+        }
+        p.at += 1
+        if last { break }
+    }
+    p.loose = loose
+    add(mut ast, p, from, .Blend { pieces, holes })?
+}
+
+priv fn block(mut ast: Ast, mut p: Parser) -> u64 fails { Problem } {
+    let open = here(p)
+    if !sees(p, "{") { fail wrong(p, "`{`") }
+    let loose = std.mem.replace(mut p.loose, false)
+    p.at += 1
+    let body = statements(mut ast, mut p, "}")?
+    close(mut p, "}", open)?
+    p.loose = loose
+    add(mut ast, p, open.from, .Block { body })?
+}
+
+priv fn condition(mut ast: Ast, mut p: Parser) -> u64 fails { Problem } {
+    let from = here(p).from
+    enter(mut p)?
+    p.at += 1
+    let cond = expression(mut ast, mut p)?
+    if sees(p, "=") { fail Problem { message: "`=` doesn't compare", span: here(p), hint: "write `==`" } }
+    let yes = block(mut ast, mut p)?
+    let no: Option<u64> = .None
+    if take(mut p, "else") { no = .Some(if sees(p, "if") { condition(mut ast, mut p)? } else { block(mut ast, mut p)? }) }
+    p.depth -= 1
+    add(mut ast, p, from, .If { cond, yes, no })?
+}
+
+priv fn choice(mut ast: Ast, mut p: Parser) -> u64 fails { Problem } {
+    let from = here(p).from
+    p.at += 1
+    let of = expression(mut ast, mut p)?
+    let open = here(p)
+    if !take(mut p, "{") { fail wrong(p, "`{` and then the cases") }
+    let loose = std.mem.replace(mut p.loose, false)
+    let arms: Vec<Arm> = []
+    while !sees(p, "}") && !(peek(p) is .End) {
+        p.made.clear()
+        let pattern = pattern(mut ast, mut p)?
+        let guard: Option<u64> = .None
+        if take(mut p, "if") { guard = .Some(binary(mut ast, mut p, 1)?) }
+        if sees(p, "->") { fail Problem { message: "`->` makes a function", span: here(p), hint: "a case is written `pattern => result`" } }
+        if !take(mut p, "=>") { fail wrong(p, "`=>` and a result") }
+        let body = expression(mut ast, mut p)?
+        arms.push(Arm { pattern, guard, body })
+        let split = take(mut p, ",") || take(mut p, ";") || p.toks[p.at].fresh || sees(p, "}") || peek(p) is .End
+        if !split { fail stray(p) }
+    }
+    close(mut p, "}", open)?
+    if arms.len() == 0 { fail Problem { message: "this `match` has no cases", span: open, hint: "add one, like `_ => nothing`" } }
+    p.loose = loose
+    add(mut ast, p, from, .Match { of, arms })?
+}
+
+priv fn pattern(mut ast: Ast, mut p: Parser) -> u64 fails { Problem } {
+    let from = here(p).from
+    if peek(p) is .Name(n) {
+        if n == "_" { p.at += 1; return add(mut ast, p, from, .Any)? }
+        if p.made.contains(n) { fail twice(n, here(p)) }
+        let name = n.clone()
+        p.made.push(name.clone())
+        p.at += 1
+        return add(mut ast, p, from, .Name { name, place: .Unknown })?
+    }
+    if peek(p) is .Open(_) { fail Problem { message: "a pattern can't have holes", span: here(p), hint: "compare with `if` instead" } }
+    if peek(p) is .Number(_) | .Text(_) || sees(p, "true") || sees(p, "false") || sees(p, "nothing") { return primary(mut ast, mut p)? }
+    if sees(p, "-") && p.toks[p.at + 1].token is .Number(_) { return prefix(mut ast, mut p, NEGATE)? }
+    if !sees(p, "[") { fail wrong(p, "a pattern: a name, a value, `_` or `[...]`") }
+    enter(mut p)?
+    let open = here(p)
+    p.at += 1
+    let all: Vec<u64> = []
+    let rests: u64 = 0
+    while !sees(p, "]") && !(peek(p) is .End) {
+        let start = here(p)
+        if take(mut p, "..") {
+            rests += 1
+            if rests > 1 { fail Problem { message: "a list pattern can only have one `..`", span: start, label: "second one" } }
+            let of = if peek(p) is .Name(_) { pattern(mut ast, mut p)? } else { add(mut ast, p, start.from, .Any)? }
+            all.push(add(mut ast, p, start.from, .Rest { of })?)
+        } else { all.push(pattern(mut ast, mut p)?) }
+        if !take(mut p, ",") { break }
+    }
+    close(mut p, "]", open)?
+    p.depth -= 1
+    add(mut ast, p, from, .List { items: all })?
+}

@@ -1,0 +1,22 @@
+# The sieve of Eratosthenes: keep the first number, drop its multiples, repeat.
+
+let sieve(numbers) = match numbers {
+  [] => []
+  [p, ..rest] if p * p > numbers[len(numbers) - 1] => numbers
+  [p, ..rest] => [p, ..sieve(filter(rest, n -> n % p != 0))]
+}
+
+let primes = sieve(range(2, 200))
+print("{len(primes)} primes below 200:")
+
+# Ten to a row, lined up on the right.
+let pad(value, width) = repeat(" ", width - len(str(value))) ++ str(value)
+let rows(list) = if len(list) > 0 {
+  take(list, 10) |> map(n -> pad(n, 5)) |> join("") |> print
+  rows(drop(list, 10))
+}
+rows(primes)
+
+# Neighbours that differ by two.
+let twins = zip(primes, drop(primes, 1)) |> filter(pair -> pair[1] - pair[0] == 2)
+print("twins: {twins |> map(pair -> join(pair, "-")) |> join(" ")}")

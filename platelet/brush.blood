@@ -1,0 +1,90 @@
+/// Everything a hand does to the world: wipe it, paint a stroke, turn it upside down.
+namespace platelet
+
+/// An empty world inside its rim.
+pub fn clear(mut cells: [Cell], width: u64) {
+    let rows = cells.len() / width
+    for at in 0..cells.len() {
+        let x = at % width
+        let y = at / width
+        let rim = x == 0 || y == 0 || x == width - 1 || y + 1 >= rows
+        cells[at] = Cell { kind: if rim { .Wall } else { .Air } }
+    }
+}
+
+/// Turns the world upside down. A half turn, so it is the array read backwards.
+pub fn flip(mut cells: [Cell]) {
+    let n = cells.len()
+    for i in 0..n / 2 {
+        let held = cells[i]
+        cells[i] = cells[n - 1 - i]
+        cells[n - 1 - i] = held
+    }
+}
+
+/// A round-ended line. The ends may lie anywhere, even far outside the world.
+@derive(Copy)
+pub struct Stroke {
+    pub x0: i32
+    pub y0: i32
+    pub x1: i32
+    pub y1: i32
+    pub radius: u32
+}
+
+/// Square of the distance from a cell to the nearest point of the stroke.
+priv fn distance2(s: Stroke, x: u64, y: u64) -> f64 {
+    let dx = s.x1.to_f64() - s.x0.to_f64()
+    let dy = s.y1.to_f64() - s.y0.to_f64()
+    let px = x.to_f64() - s.x0.to_f64()
+    let py = y.to_f64() - s.y0.to_f64()
+    let len2 = dx * dx + dy * dy
+    let t = if len2 == 0.0 { 0.0 } else { std.num.clamp((px * dx + py * dy) / len2, 0.0, 1.0) }
+    let ex = px - t * dx
+    let ey = py - t * dy
+    ex * ex + ey * ey
+}
+
+/// The part of `0..limit` that lies within `radius` of `a` or `b` or between them.
+priv fn span(a: i32, b: i32, radius: u32, limit: u64) -> (u64, u64) {
+    let r = radius.to_i64()
+    let lo = std.num.max(std.num.min(a, b).to_i64() - r, 0)
+    let hi = std.num.min(std.num.max(a, b).to_i64() + r + 1, limit.to_i64())
+    if hi <= lo { (0, 0) } else { (lo.to_u64(), hi.to_u64()) }
+}
+
+/// Offers every cell under the stroke, once, to `change`, along with a random number.
+priv fn each(mut cells: [Cell], width: u64, s: Stroke, mut rng: Rng, change: (Kind, u32) -> Option<Kind>) {
+    let xs = span(s.x0, s.x1, s.radius, width)
+    let ys = span(s.y0, s.y1, s.radius, cells.len() / width)
+    let edge = (s.radius.to_f64() + 0.5) * (s.radius.to_f64() + 0.5)
+    for y in ys.0..ys.1 {
+        for x in xs.0..xs.1 {
+            let at = y * width + x
+            let was = cells[at].kind
+            if was is .Wall || distance2(s, x, y) > edge { continue }
+            if change(was, rng.next()) is .Some(kind) { cells[at] = Cell.new(kind, rng.next()) }
+        }
+    }
+}
+
+/// Fills the whole stroke, whatever was there. Cells that are already right keep their grain.
+pub fn draw(mut cells: [Cell], width: u64, s: Stroke, kind: Kind, mut rng: Rng) {
+    each(mut cells, width, s, mut rng, { was, _ => if was == kind { .None } else { .Some(kind) } })
+}
+
+/// What a person's brush does. Solids and the eraser cover everything. Loose material is sprinkled
+/// and only pushes aside what is lighter. Fire also lights whatever it touches.
+pub fn paint(mut cells: [Cell], width: u64, s: Stroke, kind: Kind, mut rng: Rng) {
+    if kind is .Air || phase(kind) is .Solid {
+        draw(mut cells, width, s, kind, mut rng)
+    } else {
+        each(mut cells, width, s, mut rng, { was, roll => sprinkle(kind, was, roll) })
+    }
+}
+
+priv fn sprinkle(kind: Kind, was: Kind, roll: u32) -> Option<Kind> {
+    if kind is .Fire && was is .Wood { return .Some(.Ember) }
+    if kind is .Fire && was is .Oil | .Plant { return .Some(.Fire) }
+    if roll % 4 == 0 && (was is .Air || weight(was) < weight(kind)) { .Some(kind) } else { .None }
+}

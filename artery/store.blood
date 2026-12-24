@@ -1,0 +1,64 @@
+/// Strokes in SQLite. The list of strokes is the only thing stored: the picture is what you get
+/// by laying them down in order, and the replay is the same list played slowly.
+namespace artery
+
+/// Strokes read at a time, by the start-up load and by one page of history.
+const PAGE: i64 = 1000
+/// Stroke numbers and times travel to the page in four bytes. Nothing past that is read.
+const LAST: i64 = 4_294_967_295
+
+@derive(sql.Row)
+priv struct Row {
+    id: i64
+    at: i64
+    colour: i64
+    cells: Vec<u8>
+}
+
+pub fn open_store() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.migrate([
+        sql.Migration {
+            version: 1
+            name: "strokes"
+            up: "CREATE TABLE strokes(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, colour INTEGER NOT NULL, cells BLOB NOT NULL)"
+        }
+    ])?
+}
+
+/// Two bytes a pixel, low byte first.
+pub fn pack_cells(cells: Vec<u16>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(cells.len() * 2)
+    for c in cells { out.push_u16_le(c) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn unpack_cells(bytes: Vec<u8>) -> Vec<u16> {
+    [bytes[i * 2].to_u16() | bytes[i * 2 + 1].to_u16() << 8 for i in 0..std.num.min(bytes.len() / 2, STROKE_MAX)]
+}
+
+pub fn save(s: Stroke) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO strokes(id, at, colour, cells) VALUES(${s.id}, ${s.at}, ${s.colour}, ${pack_cells(s.cells)})".exec()?
+}
+
+/// The next strokes after number `after`, oldest first. Empty at the end.
+pub fn strokes_after(after: u64) -> Vec<Stroke> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, at, colour, cells FROM strokes WHERE id > $after AND id <= $LAST ORDER BY id LIMIT $PAGE".query_as<Row>()?
+    [Stroke {
+        id: r.id.to_u64()
+        at: std.num.clamp(r.at, 0, LAST).to_u64()
+        // Out of range becomes 255, which no palette has.
+        colour: if r.colour >= 0 && r.colour < 255 { r.colour.to_u8() } else { 255 }
+        cells: unpack_cells(r.cells)
+    } for r in rows]
+}
+
+/// Rebuilds the picture from every stroke stored.
+pub fn load_board() -> Board needs { sql.Db } fails { sql.Error } {
+    let board = Board.new()
+    loop {
+        let strokes = strokes_after(board.last)?
+        if strokes.len() == 0 { break }
+        for s in strokes { board.apply(s) }
+    }
+    board
+}

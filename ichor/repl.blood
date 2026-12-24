@@ -1,0 +1,133 @@
+/// The conversation at the prompt. Also reads programs piped in, without the decoration.
+namespace ichor
+
+@derive(Copy)
+pub struct Look {
+    /// A person is typing, so prompts are welcome.
+    pub live: bool
+    pub paint: Paint
+}
+
+/// The outside world while a person is typing: Ctrl-C stops the program, not ichor.
+pub layer World.Watched(signals: view std.sys.SignalWatcher): World needs { std.sys.Stdio, std.sys.Signals } {
+    fn print(line: str) fails { std.sys.IoError } { std.sys.Stdio.write_out(line)? }
+    fn interrupted() -> bool { (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) }
+}
+
+/// The longest answer to show in full.
+const LONG_ANSWER: u64 = 600
+
+/// What came of one piece of input.
+@derive(Copy)
+priv enum Outcome { Fine, Wrong, Unfinished }
+
+/// Runs a whole conversation. Answers the exit status.
+pub fn repl(look: Look) -> u8 needs { std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError, std.io.TooLong } {
+    let s = Session.new(Limits {})
+    if !look.live { return provide { World.Plain } { converse(mut s, look)? } }
+    let signals = std.sys.Signals.open([.Int])?
+    defer hang_up(move signals)
+    provide { World.Watched(signals) } { converse(mut s, look)? }
+}
+
+priv fn hang_up(move signals: std.sys.SignalWatcher) needs { std.sys.Signals } { signals.close() ?? () }
+
+/// Reads and runs until the input ends or someone types `:quit`.
+priv fn converse(mut s: Session, look: Look) -> u8 needs { std.sys.Stdio, World } fails { std.sys.IoError, std.io.TooLong } {
+    let paint = look.paint
+    let input = std.io.StdinLineReader.new(std.io.Options.bounded(16_777_216))
+    let failed = false
+    let pending = ""
+    let first: u64 = 1
+    let count: u64 = 0
+    if look.live { say("${paint.with(RED, "ichor")} ${paint.with(GREY, "0.1.0   :help for a tour, Ctrl-D to leave")}\n\n")? }
+    loop {
+        if look.live { say(paint.with(RED, if pending == "" { "» " } else { "· " }))? }
+        let read = input.next_line_bytes()?
+        let over = read is .None
+        let line = if read is .Some(bytes) { std.text.from_utf8_lossy(bytes) } else { "" }
+        count += 1
+        // Ctrl-C at the prompt throws away what was typed so far.
+        if World.interrupted() { pending = "" }
+        if pending == "" {
+            first = count
+            let word = line.trim()
+            if word == ":quit" || word == ":q" { break }
+            if word.starts_with(":") { say(if word == ":help" { help(paint) } else { "try :help or :quit\n" })?; continue }
+        }
+        pending.push(line)
+        // More lines may come, unless the input is over or the person left one empty.
+        let more = !over && !(look.live && line.trim() == "")
+        if pending.trim() != "" {
+            // A line that starts with a pipe carries on from the last result.
+            let text = if pending.trim().starts_with("|>") { "_ $pending" } else { pending.clone() }
+            let outcome = answer(mut s, first, text, more, look)?
+            if outcome is .Unfinished { pending.push("\n"); continue }
+            if outcome is .Wrong { failed = true }
+        }
+        pending = ""
+        if over {
+            // Leave the shell's prompt a line of its own after Ctrl-D.
+            if look.live { say("\n")? }
+            break
+        }
+    }
+    if failed && !look.live { 1 } else { 0 }
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(s)? }
+
+/// Runs one piece of input and shows its value or what is wrong with it.
+priv fn answer(mut s: Session, line: u64, text: str, more: bool, look: Look) -> Outcome needs { std.sys.Stdio, World } fails { std.sys.IoError } {
+    let shown = try { evaluate(mut s, if look.live { "repl" } else { "stdin" }, line, text)? } catch {
+        std.sys.IoError { path, kind } => { fail std.sys.IoError { path, kind } }
+        p => {
+            if p.unfinished && more { s.sources.truncate(s.sources.len() - 1); return .Unfinished }
+            std.sys.Stdio.write_err_bytes(s.report(p, look.paint))?
+            return .Wrong
+        }
+    }
+    if shown == "" { return .Fine }
+    if shown.len() > LONG_ANSWER {
+        let cut = shown[0..shown.floor_char_boundary(LONG_ANSWER)].clone()
+        shown = "$cut… ${look.paint.with(GREY, "(${grouped(shown.len() - cut.len())} more, `print(_)` shows it all)")}"
+    }
+    say(if look.live { "${look.paint.with(GREY, "=")} ${look.paint.with(AMBER, shown)}\n" } else { "$shown\n" })?
+    .Fine
+}
+
+/// The value of `text` as text, or "" when there is nothing to show. `_` remembers it.
+priv fn evaluate(mut s: Session, name: str, line: u64, text: str) -> str needs { World } fails { Problem, std.sys.IoError } {
+    let v = s.run(name, line, text)?
+    if v is .Nothing { return "" }
+    s.define("_", v)
+    s.show(v)?
+}
+
+/// What `:help` prints. The list of built-ins comes from the table they are defined in.
+pub fn help(paint: Paint) -> str {
+    let out = """
+        let name = 5                     give a value a name
+        let double(n) = n * 2            make a function
+        n -> n * 2    (a, b) -> a + b    functions without a name
+        range(1, 6) |> map(double)       pipe a value into a call as its first argument
+        "2 + 2 is {2 + 2}"               text with holes
+        if a > b { a } else { b }        everything gives back a value
+        match list {                     take values apart
+          [] => 0
+          [first, ..rest] => first
+        }
+        [0, ..list, 9]    list[0]        build lists, pick items
+        + - * / %   ++   == != < <= > >=   and or not   true false nothing   # comment
+
+        `_` is the last result, and a line that starts with |> carries on from it.
+        Ctrl-C stops a program that runs too long.
+
+
+        """
+    for b in BUILTINS {
+        let head = "${b.name}(${b.params})"
+        out.push("${paint.with(AMBER, head)}${std.text.repeat(" ", 26 - std.num.min(head.len(), 25))}${paint.with(GREY, b.says)}\n")
+    }
+    out
+}

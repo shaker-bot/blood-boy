@@ -1,0 +1,189 @@
+/// The rules of the game. `step` is the only code that moves anything: the player's key presses
+/// and the model checker both go through it.
+namespace crypt
+
+/// Most monsters a level may hold.
+pub const MONSTERS: u64 = 4
+/// Where a monster is once it has fallen into a pit.
+pub const GONE: u8 = 255
+
+@derive(Copy, Eq, Show)
+pub enum Action { North, East, South, West, Wait }
+
+/// Keys, doors and pits carry their number, which is their bit in the masks of `State`.
+@derive(Copy, Eq, Show)
+pub enum Tile {
+    Wall
+    Floor
+    Exit
+    Key(u8)
+    Door(u8)
+    Pit(u8)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Monster {
+    /// Steps towards the hero.
+    Ghoul
+    /// Walks a straight line and turns round when blocked.
+    Sentry { sideways: bool }
+}
+
+/// A position. Squares are numbered left to right, top to bottom.
+@derive(Copy, Eq, Hash, Show)
+pub struct State {
+    pub hero: u8 = 0
+    pub caught: bool = false
+    pub keys_taken: u16 = 0
+    pub doors_opened: u16 = 0
+    /// Pits that are open now. A cracked slab is a pit that starts closed.
+    pub pits_open: u32 = 0
+    /// Pits a ghoul fell into. Its bones make solid ground.
+    pub pits_filled: u32 = 0
+    pub monsters: [u8; 4] = [255, 255, 255, 255]
+    /// One bit per sentry, set while it walks left or up.
+    pub reversed: u8 = 0
+}
+
+/// Everything about a level that never changes, plus the position it starts in.
+@derive(Eq)
+pub struct Level {
+    pub name: str
+    pub note: str
+    /// The drawing the level was read from.
+    pub rows: Vec<str>
+    pub width: u8
+    pub tiles: Vec<Tile>
+    pub monsters: Vec<Monster>
+    pub start: State
+}
+
+pub fn Level.height(l: Level) -> u8 { (l.tiles.len() / l.width.to_u64()).to_u8() }
+
+pub fn Level.at(l: Level, square: u8) -> Tile { l.tiles[square.to_u64()] }
+
+pub fn State.has_pit(s: State, i: u8) -> bool { s.pits_open >> i.to_u32() & 1 == 1 }
+
+pub fn State.has_bones(s: State, i: u8) -> bool { s.pits_filled >> i.to_u32() & 1 == 1 }
+
+pub fn State.has_taken(s: State, i: u8) -> bool { s.keys_taken >> i.to_u16() & 1 == 1 }
+
+pub fn State.has_opened(s: State, i: u8) -> bool { s.doors_opened >> i.to_u16() & 1 == 1 }
+
+pub fn State.keys_held(s: State) -> u64 {
+    s.keys_taken.popcount().to_u64() - s.doors_opened.popcount().to_u64()
+}
+
+pub fn Level.escaped(l: Level, s: State) -> bool { l.at(s.hero) is .Exit }
+
+pub fn Level.is_over(l: Level, s: State) -> bool { s.caught || l.escaped(s) }
+
+priv fn bit16(i: u8) -> u16 { let one: u16 = 1; one << i.to_u16() }
+
+priv fn bit32(i: u8) -> u32 { let one: u32 = 1; one << i.to_u32() }
+
+/// The square one step away. The outer wall keeps every walker inside the grid.
+pub fn Level.beside(l: Level, square: u8, a: Action) -> u8 {
+    match a {
+        .North => square - l.width
+        .South => square + l.width
+        .East => square + 1
+        .West => square - 1
+        .Wait => square
+    }
+}
+
+/// Walls and locked doors stop everyone, and two monsters never share a square.
+priv fn blocks_monster(l: Level, s: State, square: u8) -> bool {
+    let solid = match l.at(square) {
+        .Wall => true
+        .Door(i) => !s.has_opened(i)
+        _ => false
+    }
+    solid || s.has_monster(square)
+}
+
+pub fn State.has_monster(s: State, square: u8) -> bool {
+    for m in s.monsters { if m == square { return true } }
+    false
+}
+
+priv fn move_ghoul(l: Level, mut s: State, i: u64) {
+    let here = s.monsters[i]
+    let (x, y) = (here % l.width, here / l.width)
+    let (hx, hy) = (s.hero % l.width, s.hero / l.width)
+    let dx = if hx > x { hx - x } else { x - hx }
+    let dy = if hy > y { hy - y } else { y - hy }
+    let across: Action = if hx > x { .East } else { .West }
+    let along: Action = if hy > y { .South } else { .North }
+    let (first, second) = if dx >= dy { (across, along) } else { (along, across) }
+    let to = l.beside(here, first)
+    if blocks_monster(l, s, to) {
+        if dx == 0 || dy == 0 { return }
+        to = l.beside(here, second)
+        if blocks_monster(l, s, to) { return }
+    }
+    s.monsters[i] = to
+    if l.at(to) is .Pit(p) && s.has_pit(p) {
+        s.monsters[i] = GONE
+        s.pits_open &= ~bit32(p)
+        s.pits_filled |= bit32(p)
+    }
+}
+
+/// The way sentry `i` is walking.
+pub fn State.heading(s: State, i: u64, sideways: bool) -> Action {
+    let back = s.reversed >> i.to_u8() & 1 == 1
+    if sideways { if back { .West } else { .East } } else if back { .North } else { .South }
+}
+
+priv fn move_sentry(l: Level, mut s: State, i: u64, sideways: bool) {
+    let me: u8 = 1
+    let me = me << i.to_u8()
+    for _ in 0..2u64 {
+        let to = l.beside(s.monsters[i], s.heading(i, sideways))
+        let pit = l.at(to) is .Pit(p) && s.has_pit(p)
+        if !pit && !blocks_monster(l, s, to) {
+            s.monsters[i] = to
+            return
+        }
+        s.reversed ^= me
+    }
+}
+
+/// Plays one turn: the hero acts, then every monster moves in order.
+/// `.None` means the rules do not allow `a` here.
+pub fn step(l: Level, s: State, a: Action) -> Option<State> {
+    if l.is_over(s) { return .None }
+    let n = s
+    if !(a is .Wait) {
+        let to = l.beside(s.hero, a)
+        if s.has_monster(to) { return .None }
+        match l.at(to) {
+            .Wall => return .None
+            .Pit(i) => if s.has_pit(i) { return .None }
+            .Door(i) => if !s.has_opened(i) {
+                if s.keys_held() == 0 { return .None }
+                n.doors_opened |= bit16(i)
+            }
+            .Key(i) => n.keys_taken |= bit16(i)
+            .Floor | .Exit => {}
+        }
+        n.hero = to
+        // A cracked slab gives way behind the hero, unless bones already fill the hole.
+        if l.at(s.hero) is .Pit(i) && !s.has_bones(i) { n.pits_open |= bit32(i) }
+        if l.escaped(n) { return .Some(n) }
+    }
+    for i in 0..l.monsters.len() {
+        if n.monsters[i] == GONE { continue }
+        match l.monsters[i] {
+            .Ghoul => move_ghoul(l, mut n, i)
+            .Sentry { sideways } => move_sentry(l, mut n, i, sideways)
+        }
+        if n.monsters[i] == n.hero {
+            n.caught = true
+            break
+        }
+    }
+    .Some(n)
+}

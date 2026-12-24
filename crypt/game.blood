@@ -1,0 +1,146 @@
+/// One player's session: which floor they are on, every position since they arrived, and what the
+/// checker said about each one. No drawing here.
+namespace crypt
+
+/// Time between two batches of digging, so each rejected dungeon can be seen.
+const DIG_NS: u64 = 35_000_000
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    Go(Action)
+    Undo
+    Restart
+    Hint
+    /// Goes down only once the hero has escaped.
+    Continue
+    /// Goes down whatever has happened.
+    NextFloor
+    FloorAbove
+    Quit
+}
+
+pub struct Turn {
+    pub state: State
+    /// Whether there is still a way out from here.
+    pub proof: Proof
+}
+
+pub struct Game {
+    pub seed: u64
+    /// Counts from 1. Floors past the hand-made ones are dug on arrival.
+    pub floor: u64
+    pub level: Level
+    /// Never empty. The last one is now.
+    pub turns: Vec<Turn>
+    pub hints: u64 = 0
+    pub hint_shown: bool = false
+    /// How long the checker took to prove this floor.
+    pub proof_ns: u64 = 0
+    /// Set while a floor is being dug.
+    pub digger: Option<Digger> = .None
+    /// The dungeon it drew last.
+    pub candidate: Option<Candidate> = .None
+    /// The position to slide the figures from, and when they set off (0: not yet drawn).
+    pub before: State = State {}
+    pub moved_ns: u64 = 0
+    pub dug_ns: u64 = 0
+}
+
+pub fn Game.new(seed: u64) -> Game needs { std.sys.Clock } fails { BadMap } { Game.on(seed, 1, hand_made(0)?) }
+
+pub fn Game.on(seed: u64, floor: u64, move level: Level) -> Game needs { std.sys.Clock } {
+    let g = Game { seed, floor, level: level.clone(), turns: [] }
+    g.play(level)
+    g
+}
+
+pub fn Game.now(g: Game) -> view Turn { g.turns[g.turns.len() - 1] }
+
+pub fn Game.moves(g: Game) -> u64 { g.turns.len() - 1 }
+
+pub fn Game.par(g: Game) -> u64 { g.turns[0].proof.moves() }
+
+pub fn Game.escaped(g: Game) -> bool { g.level.escaped(g.now().state) }
+
+/// Proves the level and puts the hero at its start.
+priv fn Game.play(mut g: Game, move level: Level) needs { std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    let proof = prove(level, level.start)
+    g.proof_ns = std.sys.Clock.now() - began
+    g.before = level.start
+    g.turns = [Turn { state: level.start, proof }]
+    g.level = level
+    g.hints = 0
+    g.hint_shown = false
+    g.digger = .None
+    g.candidate = .None
+}
+
+priv fn Game.enter(mut g: Game, floor: u64) needs { std.sys.Clock } {
+    g.floor = floor
+    if floor <= HAND_MADE {
+        g.play(hand_made(floor - 1) ?? return)
+    } else {
+        g.digger = .Some(Digger.new(g.seed, floor))
+        g.candidate = .None
+    }
+}
+
+/// Brings the game up to date with the clock. Safe to call several times per frame.
+pub fn Game.tick(mut g: Game, now_ns: u64) needs { std.sys.Clock } {
+    if g.moved_ns == 0 { g.moved_ns = now_ns }
+    if g.digger.is_some() && now_ns >= g.dug_ns + DIG_NS {
+        g.dug_ns = now_ns
+        g.dig()
+    }
+}
+
+/// Digs one batch of dungeons, and starts the floor once the digger has a good one.
+pub fn Game.dig(mut g: Game) needs { std.sys.Clock } {
+    let .Some(d) = std.mem.replace(mut g.digger, .None) else { return }
+    if d.is_done() {
+        if d.best is .Some(level) { g.play(level.clone()) }
+        return
+    }
+    g.candidate = .Some(d.dig_batch())
+    g.digger = .Some(d)
+}
+
+priv fn Game.leave_position(mut g: Game) {
+    g.before = g.now().state
+    g.moved_ns = 0
+    g.hint_shown = false
+}
+
+/// Applies a key press. Returns false when the player wants to leave.
+pub fn Game.apply(mut g: Game, msg: Msg) -> bool needs { std.sys.Clock } {
+    let digging = g.digger.is_some()
+    match msg {
+        .Quit => return false
+        .Continue => if !digging && g.escaped() { g.enter(g.floor + 1) }
+        .NextFloor => if !digging { g.enter(g.floor + 1) }
+        .FloorAbove => if g.floor > 1 { g.enter(g.floor - 1) }
+        .Go(a) => if !digging && step(g.level, g.now().state, a) is .Some(next) {
+            g.leave_position()
+            g.turns.push(Turn { state: next, proof: prove(g.level, next) })
+        }
+        .Undo => if !digging && g.turns.len() > 1 {
+            g.leave_position()
+            g.turns.truncate(g.turns.len() - 1)
+        }
+        .Restart => if !digging {
+            g.leave_position()
+            g.turns.truncate(1)
+        }
+        .Hint => if !digging && !g.hint_shown && g.now().proof.moves() > 0 {
+            g.hint_shown = true
+            g.hints += 1
+        }
+    }
+    true
+}
+
+/// The best next move, while the player is asking for it.
+pub fn Game.hint(g: Game) -> Option<Action> {
+    if g.hint_shown && g.now().proof.answer is .WayOut(path) && path.len() > 0 { .Some(path[0]) } else { .None }
+}

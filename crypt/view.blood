@@ -1,0 +1,244 @@
+/// Draws the game: the picture on the left, what the checker has to say on the right.
+/// Pure: the same game at the same moment always gives the same screen.
+namespace crypt
+
+const RED: tui.Color = tui.Color.hex(0xe0394a)
+const GOLD: tui.Color = tui.Color.hex(0xffc84a)
+const TEAL: tui.Color = tui.Color.hex(0x3fd6c0)
+const BONE: tui.Color = tui.Color.hex(0xe9e4d4)
+const GREY: tui.Color = tui.Color.hex(0x9a94a6)
+const FAINT: tui.Color = tui.Color.hex(0x5f5a6b)
+const INK: tui.Color = tui.Color.hex(0x14121a)
+
+/// How long a step takes to slide from square to square.
+const SLIDE_NS: u64 = 110_000_000
+
+/// Characters the largest picture takes: 6 pixels a square and the frame, two pixel rows a line.
+const MAP_COLS: u64 = (MAX_WIDTH - 2) * SIDE + 2
+const MAP_ROWS: u64 = ((MAX_HEIGHT - 2) * SIDE + 2) / 2
+const PANEL_MIN: u64 = 23
+const PANEL_MAX: u64 = 34
+
+priv fn colour(c: Rgb) -> tui.Color { tui.Color.rgb(c.r, c.g, c.b) }
+
+/// 12345 -> "12,345".
+pub fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+pub fn milliseconds(ns: u64) -> str {
+    let ms = ns.to_f64() / 1.0e6
+    std.text.fmt_f64_fixed(ms, if ms < 10.0 { 2 } else { 0 })
+}
+
+priv fn plural(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "${grouped(n)} ${one}s" } }
+
+priv fn picture(mut v: tui.View<Msg>, p: Picture, label: str, back: tui.Color) {
+    let middle = p.height / 4
+    let text = "  $label  "
+    let from = if p.width > text.len() { (p.width - text.len()) / 2 } else { 0 }
+    for line in 0..p.height / 2 {
+        v.rich { v =>
+            let x: u64 = 0
+            while x < p.width {
+                if label.len() > 0 && x == from && line + 1 >= middle && line <= middle + 1 {
+                    let blank = std.text.repeat(" ", text.len())
+                    v.span(if line == middle { text } else { blank }, foreground: INK, background: back, bold: true)
+                    x += text.len()
+                    continue
+                }
+                let top = p.pixels[line * 2 * p.width + x]
+                let bottom = p.pixels[(line * 2 + 1) * p.width + x]
+                v.span("▀", foreground: colour(top), background: colour(bottom))
+                x += 1
+            }
+        }
+    }
+}
+
+priv fn prose(mut v: tui.View<Msg>, s: str, ink: tui.Color) {
+    v.text(s, foreground: ink, wrap: true, width: .Fill)
+}
+
+priv fn gap(mut v: tui.View<Msg>) { v.spacer(.Fill, .fixed(1)) }
+
+priv fn key_hints(mut v: tui.View<Msg>, hints: Vec<(str, str)>) {
+    v.row(width: .Hug, height: .fixed(1), gap: 2) { v =>
+        for (key, label) in hints {
+            v.rich { v =>
+                v.span(key, foreground: GOLD, bold: true)
+                v.span(" $label", foreground: GREY)
+            }
+        }
+    }
+}
+
+pub fn way_name(a: Action) -> str {
+    match a { .North => "Go up", .East => "Go right", .South => "Go down", .West => "Go left", .Wait => "Stand still" }
+}
+
+/// What the checker says about the position the hero is in now.
+priv fn verdict_panel(g: Game, mut v: tui.View<Msg>) {
+    let proof = g.now().proof
+    let left = proof.moves()
+    if g.escaped() {
+        let over = g.moves() - g.par()
+        v.text("ESCAPED in ${g.moves()}", foreground: TEAL, bold: true)
+        if over == 0 {
+            prose(mut v, "Nobody can do better: the checker proved it.", GREY)
+        } else {
+            prose(mut v, "${plural(over, "move")} over the best possible.", GREY)
+        }
+        if g.hints > 0 { prose(mut v, "You asked for ${plural(g.hints, "hint")}.", GREY) }
+        gap(mut v)
+        key_hints(mut v, [("enter", "go deeper")])
+        return
+    }
+    if g.now().state.caught {
+        v.text("CAUGHT", foreground: RED, bold: true)
+        prose(mut v, "Something got to you first.", GREY)
+        gap(mut v)
+        key_hints(mut v, [("u", "undo"), ("r", "restart")])
+        return
+    }
+    match proof.answer {
+        .NoWayOut => {
+            v.text("NO WAY OUT", foreground: RED, bold: true)
+            prose(mut v, "${plural(proof.positions, "position")} within reach. The checker tried them all and none leads out.", GREY)
+            gap(mut v)
+            key_hints(mut v, [("u", "undo")])
+        }
+        .NotProved => {
+            v.text("NOT PROVED", foreground: GOLD, bold: true)
+            prose(mut v, "The search stopped at ${grouped(proof.positions)} positions. There may be a way out.", GREY)
+        }
+        .WayOut(_) => if g.hint() is .Some(a) {
+            v.text(way_name(a), foreground: GOLD, bold: true)
+            prose(mut v, "${plural(left, "move")} to the stairs from here.", GREY)
+        } else {
+            v.text("Still winnable", foreground: TEAL)
+            prose(mut v, "Stuck? h shows the best next move.", FAINT)
+        }
+    }
+}
+
+priv fn play_panel(g: Game, mut v: tui.View<Msg>) {
+    let first = g.turns[0].proof
+    let keys = g.now().state.keys_held()
+    v.text(g.level.name, foreground: BONE, bold: true)
+    prose(mut v, if g.level.note.len() > 0 { g.level.note } else { "Dug from seed ${g.seed}." }, GREY)
+    gap(mut v)
+    v.row(width: .Fill, height: .fixed(1), gap: 2) { v =>
+        v.text("moves ${g.moves()}", foreground: BONE)
+        v.text("best ${g.par()}", foreground: GREY)
+        v.text(if keys == 0 { "" } else { "keys $keys" }, foreground: GOLD, bold: true)
+    }
+    gap(mut v)
+    // From the start, that is. It fades once the hero has thrown the chance away.
+    let alive = first.moves() > 0 && (g.escaped() || g.now().proof.moves() > 0)
+    v.text("PROVED WINNABLE", foreground: if alive { TEAL } else { FAINT }, bold: true)
+    prose(mut v, "${g.par()} moves, and no way is shorter. ${plural(first.positions, "position")} checked in ${milliseconds(g.proof_ns)} ms.", GREY)
+    gap(mut v)
+    verdict_panel(g, mut v)
+}
+
+priv fn tally(mut v: tui.View<Msg>, count: u64, what: str, ink: tui.Color) {
+    v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+        v.text("$count", foreground: ink, bold: true, width: .fixed(4), align: .End)
+        v.text(what, foreground: GREY)
+    }
+}
+
+priv fn dig_panel(d: Digger, seed: u64, mut v: tui.View<Msg>) {
+    v.text("Digging", foreground: BONE, bold: true)
+    prose(mut v, "Every dungeon is drawn at random, then the checker looks for a way out.", GREY)
+    gap(mut v)
+    tally(mut v, d.drawn, "drawn", BONE)
+    tally(mut v, d.no_way_out, "had no way out", RED)
+    if d.not_proved > 0 { tally(mut v, d.not_proved, "not proved", GOLD) }
+    tally(mut v, d.too_easy, "were too easy", GOLD)
+    tally(mut v, d.drawn - d.no_way_out - d.not_proved - d.too_easy, "worth playing", TEAL)
+    gap(mut v)
+    prose(mut v, if d.best_par > 0 { "Hardest so far needs ${d.best_par} moves." } else { "Nothing worth playing yet." }, GREY)
+    prose(mut v, "Seed $seed.", FAINT)
+}
+
+priv fn stamp_of(verdict: Verdict) -> (str, tui.Color) {
+    match verdict {
+        .NoWayOut => ("NO WAY OUT", RED)
+        .NotProved => ("NOT PROVED", GOLD)
+        .TooEasy => ("TOO EASY", GOLD)
+        .Proved => ("PROVED", TEAL)
+    }
+}
+
+priv fn map_panel(g: Game, mut v: tui.View<Msg>, now_ns: u64) {
+    if g.digger.is_some() {
+        let .Some(c) = g.candidate else { return }
+        let (label, ink) = stamp_of(c.verdict)
+        picture(mut v, paint(c.level, c.level.start, c.level.start, 1.0, .Lost), label, ink)
+        return
+    }
+    let s = g.now().state
+    let since = if g.moved_ns == 0 || now_ns < g.moved_ns { 0 } else { now_ns - g.moved_ns }
+    let share = std.num.min(since.to_f64() / SLIDE_NS.to_f64(), 1.0)
+    let mood: Mood = if s.caught { .Caught } else if g.now().proof.answer is .NoWayOut { .Lost } else { .Normal }
+    let p = paint(g.level, g.before, s, share, mood)
+    if g.hint() is .Some(a) {
+        // Pulses once a second.
+        let beat = (now_ns / 1_000_000 % 1000).to_f64() / 1000.0
+        p.mark(g.level, g.level.beside(s.hero, a), 0.35 + 0.65 * (if beat < 0.5 { beat * 2.0 } else { 2.0 - beat * 2.0 }))
+    }
+    let (label, ink) = if share < 1.0 { ("", TEAL) } else if s.caught { ("CAUGHT", RED) } else if g.escaped() { ("ESCAPED", TEAL) } else { ("", TEAL) }
+    picture(mut v, p, label, ink)
+}
+
+pub fn draw(g: Game, mut v: tui.View<Msg>) {
+    let cols = v.width().to_u64()
+    let rows = v.height().to_u64()
+    let now_ns = v.now()
+    if cols < MAP_COLS + 1 + PANEL_MIN || rows < MAP_ROWS + 2 {
+        v.text("crypt needs a terminal of at least ${MAP_COLS + 1 + PANEL_MIN} x ${MAP_ROWS + 2} (this is $cols x $rows)", wrap: true, width: .Fill)
+        return
+    }
+    let room = cols - MAP_COLS - 1
+    let space = if room >= PANEL_MIN + 6 { 3 } else { 1 }
+    let panel = std.num.min(cols - MAP_COLS - space, PANEL_MAX)
+    v.col(width: .Fill, height: .Fill, align: .Center, justify: .Center) { v =>
+        v.row(width: .fixed((MAP_COLS + space + panel).to_u16()), height: .fixed(MAP_ROWS.to_u16()), gap: space.to_u8()) { v =>
+            v.col(width: .fixed(MAP_COLS.to_u16()), height: .Fill, align: .Center, justify: .Center) { v => map_panel(g, mut v, now_ns) }
+            v.col(width: .fixed(panel.to_u16()), height: .Fill) { v =>
+                v.row(width: .Fill, height: .fixed(1)) { v =>
+                    v.text("CRYPT", foreground: RED, bold: true)
+                    v.spacer(.Fill, .fixed(1))
+                    v.text(if g.floor <= HAND_MADE { "floor ${g.floor} of $HAND_MADE" } else { "floor ${g.floor}" }, foreground: FAINT)
+                }
+                gap(mut v)
+                if g.digger is .Some(d) { dig_panel(d, g.seed, mut v) } else { play_panel(g, mut v) }
+            }
+        }
+        gap(mut v)
+        key_hints(mut v, [("arrows", "move"), ("space", "wait"), ("h", "hint"), ("u", "undo"), ("r", "restart"), ("n", "skip"), ("b", "back"), ("q", "quit")])
+    }
+}
+
+pub fn key(ev: terminal.Event) -> Option<Msg> {
+    let bindings: [(u32, Msg); 21] = [
+        (terminal.KEY_UP, .Go(.North)), ('w', .Go(.North)), ('k', .Go(.North))
+        (terminal.KEY_RIGHT, .Go(.East)), ('d', .Go(.East)), ('l', .Go(.East))
+        (terminal.KEY_DOWN, .Go(.South)), ('s', .Go(.South)), ('j', .Go(.South))
+        (terminal.KEY_LEFT, .Go(.West)), ('a', .Go(.West))
+        (' ', .Go(.Wait)), ('.', .Go(.Wait))
+        ('h', .Hint), ('u', .Undo), ('r', .Restart)
+        ('n', .NextFloor), (terminal.KEY_ENTER, .Continue), ('b', .FloorAbove)
+        ('q', .Quit), (terminal.KEY_ESCAPE, .Quit)
+    ]
+    for (code, msg) in bindings { if tui.matches_chord(tui.chord(code, 0), ev) { return .Some(msg) } }
+    .None
+}

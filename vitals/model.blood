@@ -59,7 +59,7 @@ pub fn State.absorb(mut s: State, move next: Reading, elapsed_ns: u64) {
             s.cores.push(busy_permille(before, next.cores[i]))
         }
         s.cpu_history.push(s.cpu)
-        if s.cpu_history.len() > KEEP { let _ = s.cpu_history.remove(0) ?? 0 }
+        if s.cpu_history.len() > KEEP { s.cpu_history.drop_front(1) }
         s.rx_rate = rate(s.now.net_rx, next.net_rx, elapsed_ns)
         s.tx_rate = rate(s.now.net_tx, next.net_tx, elapsed_ns)
         let old: Map<u64, u64> = Map.new()
@@ -99,5 +99,5 @@ pub fn State.beat(mut s: State, elapsed_ns: u64) {
         s.phase = s.phase + step
         s.phase = s.phase - s.phase.floor()
     }
-    while s.ecg.len() > KEEP { let _ = s.ecg.remove(0) ?? Span { lo: 0, hi: 0 } }
+    if s.ecg.len() > KEEP { s.ecg.drop_front(s.ecg.len() - KEEP) }
 }
