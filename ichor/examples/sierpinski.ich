@@ -1,0 +1,16 @@
+# Each step stands the triangle on two copies of itself.
+
+let grow(rows, steps) = if steps == 0 { rows } else {
+  let side = repeat(" ", len(rows))
+  let top = rows |> map(row -> side ++ row ++ side)
+  let bottom = rows |> map(row -> row ++ " " ++ row)
+  grow(top ++ bottom, steps - 1)
+}
+
+# Trailing spaces only get in the way.
+let trim(line) = match chars(line) {
+  [..start, " "] => trim(join(start, ""))
+  _ => line
+}
+
+grow(["*"], 5) |> map(trim) |> each(print)

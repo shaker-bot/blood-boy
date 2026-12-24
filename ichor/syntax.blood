@@ -1,0 +1,127 @@
+/// The shape of an ichor program: a flat list of nodes that point at each other by number.
+namespace ichor
+
+/// A stretch of source, counted in bytes across everything the session has read.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub from: u64
+    pub to: u64
+}
+
+/// Something wrong with a program, written for the person who typed it.
+pub struct Problem {
+    pub message: str
+    pub span: Span
+    /// A few words to put beside the carets.
+    pub label: str = ""
+    /// What to try instead.
+    pub hint: str = ""
+    /// The source stopped too early, so more lines could still make it right.
+    pub unfinished: bool = false
+    /// Someone pressed Ctrl-C.
+    pub stopped: bool = false
+}
+
+/// Where the value of a name lives. Worked out before the program runs.
+@derive(Copy, Eq, Show)
+pub enum Place {
+    Unknown
+    Local(u32)
+    Captured(u32)
+    /// The function that is running, for recursion.
+    Itself
+    Global(u32)
+    Builtin(u32)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Op { Or, And, Equal, Differ, Less, LessEqual, More, MoreEqual, Add, Subtract, Join, Multiply, Divide, Remainder }
+
+/// Every operator, how it is written and how tightly it binds.
+pub const OPS: [(Op, str, u64); 14] = [
+    (.Or, "or", 1), (.And, "and", 2),
+    (.Equal, "==", 4), (.Differ, "!=", 4), (.LessEqual, "<=", 4), (.MoreEqual, ">=", 4), (.Less, "<", 4), (.More, ">", 4),
+    (.Add, "+", 6), (.Subtract, "-", 6), (.Join, "++", 6),
+    (.Multiply, "*", 7), (.Divide, "/", 7), (.Remainder, "%", 7),
+]
+
+/// Binding strength of everything that is not a two-sided operator, on the same scale as `OPS`.
+pub const LOOSE: u64 = 0
+pub const NOT: u64 = 3
+pub const COMPARE: u64 = 4
+pub const PIPE: u64 = 5
+pub const NEGATE: u64 = 8
+pub const TIGHT: u64 = 9
+
+@derive(Copy, Eq, Show)
+pub struct Arm {
+    pub pattern: u64
+    pub guard: Option<u64>
+    pub body: u64
+}
+
+/// One piece of a program. Every `u64` is the number of another node.
+/// Patterns use the same nodes: a `Name` in a pattern makes that name.
+@derive(Eq, Show)
+pub enum Node {
+    Nothing
+    Number(i64)
+    Truth(bool)
+    Text(str)
+    /// Text with holes. There is always one more piece than there are holes.
+    Blend { pieces: Vec<str>, holes: Vec<u64> }
+    Name { name: str, place: Place }
+    List { items: Vec<u64> }
+    /// `..xs` inside a list or a list pattern.
+    Rest { of: u64 }
+    /// `_` in a pattern.
+    Any
+    Not { of: u64 }
+    Negate { of: u64 }
+    Binary { op: Op, left: u64, right: u64 }
+    /// `piped` means the first argument was written on the left of `|>`.
+    Call { func: u64, args: Vec<u64>, piped: bool }
+    Index { of: u64, at: u64 }
+    If { cond: u64, yes: u64, no: Option<u64> }
+    Match { of: u64, arms: Vec<Arm> }
+    Block { body: Vec<u64> }
+    Let { pattern: u64, value: u64 }
+    /// `frame` is how many local values it needs, `captures` what it takes along when it is made.
+    Function { name: str, params: Vec<str>, body: u64, frame: u64, captures: Vec<Place> }
+}
+
+pub struct Ast {
+    pub nodes: Vec<Node> = []
+    pub spans: Vec<Span> = []
+    /// How many nodes deep each node goes, so nothing that walks the tree can run out of stack.
+    pub heights: Vec<u64> = []
+}
+
+/// The deepest tree the parser will build.
+pub const MAX_HEIGHT: u64 = 200
+
+/// The nodes directly under this one, in source order.
+pub fn Node.children(n: Node) -> Vec<u64> {
+    match n {
+        .Nothing | .Number(_) | .Truth(_) | .Text(_) | .Name { .. } | .Any => []
+        .Blend { holes, .. } => holes.clone()
+        .List { items } => items.clone()
+        .Block { body } => body.clone()
+        .Rest { of } | .Not { of } | .Negate { of } => [of]
+        .Binary { left, right, .. } => [left, right]
+        .Call { func, args, .. } => { let all: Vec<u64> = [func]; all.append_copy(args); all }
+        .Index { of, at } => [of, at]
+        .If { cond, yes, no } => if no is .Some(other) { [cond, yes, other] } else { [cond, yes] }
+        .Let { pattern, value } => [pattern, value]
+        .Function { body, .. } => [body]
+        .Match { of, arms } => {
+            let all: Vec<u64> = [of]
+            for arm in arms {
+                all.push(arm.pattern)
+                if arm.guard is .Some(g) { all.push(g) }
+                all.push(arm.body)
+            }
+            all
+        }
+    }
+}

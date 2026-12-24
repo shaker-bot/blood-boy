@@ -1,0 +1,42 @@
+# A language inside a language inside a language: a brainf*** interpreter in ichor, which is written
+# in Blood. Eight commands move along a tape of numbers and change them.
+
+# For every [ and ], where its partner is.
+let partners(code) = {
+  let go(at, open, found) = if at == len(code) { found } else {
+    match code[at] {
+      "[" => go(at + 1, [at, ..open], found)
+      "]" => match open {
+        [from, ..rest] => go(at + 1, rest, set(set(found, at, from), from, at))
+      }
+      _ => go(at + 1, open, found)
+    }
+  }
+  go(0, [], repeat([0], len(code)))
+}
+
+let run(program) = {
+  let code = chars(program) |> filter(c -> has?("+-<>[].", c))
+  let jump = partners(code)
+  let step(at, tape, here, out) = if at == len(code) { out } else {
+    let cell = tape[here]
+    match code[at] {
+      ">" => step(at + 1, tape, here + 1, out)
+      "<" => step(at + 1, tape, here - 1, out)
+      "+" => step(at + 1, set(tape, here, (cell + 1) % 256), here, out)
+      "-" => step(at + 1, set(tape, here, (cell + 255) % 256), here, out)
+      "." => step(at + 1, tape, here, out ++ char(cell))
+      "[" => step(if cell == 0 { jump[at] } else { at + 1 }, tape, here, out)
+      "]" => step(if cell == 0 { at + 1 } else { jump[at] }, tape, here, out)
+    }
+  }
+  step(0, repeat([0], 16), 0, "")
+}
+
+# Counts down with one cell for the digit and one for how many are left.
+print(run("++++++[>++++++++<-]>+++++++++<++++++++++[>.-<-]"))
+
+print(run(
+  "++++++++[>++++[>++>+++>+++>+<<<<-]>+>+>->>+[<]<-]" ++
+  ">>.>---.+++++++..+++.>>.<-.<.+++.------.--------.>>+."
+))

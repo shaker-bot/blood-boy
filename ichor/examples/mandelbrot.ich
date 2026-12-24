@@ -1,0 +1,20 @@
+# The Mandelbrot set with whole numbers only: 1000 stands for 1.0.
+
+let one = 1000
+let shades = chars(" .:-=+*#%@")
+
+# How many rounds a point lasts before it flies off. The last call is the loop.
+let escape(cx, cy) = {
+  let go(x, y, n) = {
+    let xx = x * x / one
+    let yy = y * y / one
+    if n == 60 or xx + yy > 4 * one { n }
+    else { go(xx - yy + cx, 2 * x * y / one + cy, n + 1) }
+  }
+  go(0, 0, 0)
+}
+
+let shade(n) = if n == 60 { "@" } else { shades[min(n / 2, 8)] }
+let row(y) = range(-52, 21) |> map(x -> shade(escape(x * 40, y))) |> join("")
+
+range(-13, 14) |> map(y -> y * 90) |> map(row) |> each(print)

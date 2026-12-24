@@ -1,0 +1,208 @@
+/// Tests for the conversation at the prompt, for running files, and for how errors are drawn.
+namespace ichor
+
+const PLAIN: Paint = Paint { on: false }
+
+/// What a session leaves on the screen.
+priv struct Seen {
+    out: str
+    err: str
+    status: u8
+}
+
+/// Feeds `typed` to ichor, as a person or through a pipe.
+priv fn session(typed: str, look: Look) -> Seen needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Signals } fails { std.sys.IoError, std.io.TooLong, std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    std.sys.Stdio.Capture.feed_text(typed)
+    let status = repl(look)?
+    Seen { out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()?, status }
+}
+
+const PIPED: Look = Look { live: false, paint: Paint { on: false } }
+const LIVE: Look = Look { live: true, paint: Paint { on: false } }
+
+test "input from a pipe prints answers and nothing else" {
+    provide { std.sys.Stdio.Capture, std.sys.Signals.Test } {
+        let seen = session("1 + 1\n\"a\"\nlet x = 3\nx * 2\nnothing\nprint(\"hi\")\n\n# done", PIPED)?
+        assert seen.out == "2\n\"a\"\n6\nhi\n"
+        assert seen.err == ""
+        assert seen.status == 0
+        assert session("", PIPED)?.out == ""
+        // Windows line ends, and no line end at all.
+        assert session("1\r\n2\r\n3", PIPED)?.out == "1\n2\n3\n"
+    }
+}
+
+test "a person gets prompts and a goodbye line" {
+    provide { std.sys.Stdio.Capture, std.sys.Signals.Test } {
+        let seen = session("let double(n) = {\n  n * 2\n}\ndouble(4)\n", LIVE)?
+        assert seen.out == "ichor 0.1.0   :help for a tour, Ctrl-D to leave\n\n» · · » = 8\n» \n"
+        assert session("5\n:quit\n6\n", LIVE)?.out.ends_with("» = 5\n» ")
+        assert std.sys.Signals.Test.open_count() == 0
+    }
+}
+
+test "an entry goes on while something is still open" {
+    provide { std.sys.Stdio.Capture, std.sys.Signals.Test } {
+        for c in [
+            ("[1,\n\n 2]", "[1, 2]\n"), ("let x =\n 5\nx", "5\n"), ("1 +\n2", "3\n"), ("sum(\n[1,\n2]\n)", "3\n"), ("match 1 {\n 1 => \"one\"\n _ => \"more\"\n}", "\"one\"\n"),
+            ("if false { 1 } else {\n2\n}", "2\n"), ("x ->\nx", "x -> x\n"),
+        ] { assert session(c.0, PIPED)?.out == c.1 }
+        // An empty line gives up on it, and so does the end of the input.
+        let seen = session("let x = [1,\n\n7\n", LIVE)?
+        assert seen.out.ends_with("» · » = 7\n» \n")
+        assert seen.err.starts_with("error: nothing closes this bracket\n")
+        let cut = session("(1 + 2", PIPED)?
+        assert cut.err.starts_with("error: nothing closes this bracket\n")
+        assert cut.status == 1
+    }
+}
+
+test "the last answer is called _, and a line can start with a pipe" {
+    provide { std.sys.Stdio.Capture, std.sys.Signals.Test } {
+        assert session("range(4)\n|> map(n -> n * n)\n|> sum\n_ + _\nlet x = 1\n1 / 0\n_", PIPED)?.out == "[0, 1, 2, 3]\n[0, 1, 4, 9]\n14\n28\n28\n"
+        // A pipe that carries on over two lines.
+        assert session("[3, 4]\n|> map(\n  n -> n + 1)", PIPED)?.out == "[3, 4]\n[4, 5]\n"
+        assert session("|> sum", PIPED)?.status == 1
+    }
+}
+
+test "an answer survives the tidying up around it" {
+    provide { std.sys.Stdio.Capture, std.sys.Signals.Test } {
+        assert session("let junk = len(range(400_000))\nrange(400_000) |> take(3)\n[\"a\"] ++ [\"b\"]\nlen(range(400_000))\n[1, \"x\"]\n_", PIPED)?.out == "[0, 1, 2]\n[\"a\", \"b\"]\n400000\n[1, \"x\"]\n[1, \"x\"]\n"
+    }
+}
+
+test "commands" {
+    provide { std.sys.Stdio.Capture, std.sys.Signals.Test } {
+        let help = session(":help", PIPED)?.out
+        for b in BUILTINS { assert help.replace("${b.name}(${b.params})", "") != help }
+        for line in help.lines() { assert line.str_width() < 80 }
+        assert session(" :q \n1", PIPED)?.out == ""
+        assert session(":what", PIPED)?.out == "try :help or :quit\n"
+    }
+}
+
+test "a very long answer is cut" {
+    provide { std.sys.Stdio.Capture, std.sys.Signals.Test } {
+        assert session("range(100_000)", PIPED)?.out.ends_with("(688,290 more, `print(_)` shows it all)\n")
+        assert session("repeat(\"é\", 5000)", PIPED)?.out.len() < 700
+    }
+}
+
+layer World.Impatient: World needs { std.sys.Stdio } {
+    fn print(line: str) fails { std.sys.IoError } { std.sys.Stdio.write_out(line)? }
+    fn interrupted() -> bool { true }
+}
+
+test "Ctrl-C stops the program and keeps the conversation going" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("let spin(n) = spin(n + 1)\nspin(0)\n[1,\n7\n")
+        provide { World.Impatient } { assert converse(mut Session.new(Limits {}), LIVE)? == 0 }
+        assert std.sys.Stdio.Capture.stderr_text()? == "stopped\n  ╭─ repl:1:15\n1 │ let spin(n) = spin(n + 1)\n  │               ^^^^^^^^^^^ was running this\n     in `spin`, called from repl:1\n"
+        // At the prompt it threw away `[1,`, so 7 is an entry of its own.
+        assert std.sys.Stdio.Capture.stdout_text()?.ends_with("» · = 7\n» \n")
+    }
+}
+
+// ---- files
+
+test "running a file" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        std.sys.Fs.write("good.ich", b"print(\"hi\")\n1 + 1".to_vec())?
+        assert run_file("good.ich", PLAIN)? == 0
+        // Only what the program prints, not the value of its last line.
+        assert std.sys.Stdio.Capture.stdout_text()? == "hi\n"
+        std.sys.Fs.write("bad.ich", b"print(1)\n\n  1 / 0".to_vec())?
+        assert run_file("bad.ich", PLAIN)? == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "error: you can't divide by zero\n  ╭─ bad.ich:3:7\n3 │   1 / 0\n  │       ^ this is 0\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Fs.write("not_text.ich", b"let \xff".to_vec())?
+        assert run_file("not_text.ich", PLAIN)? == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "ichor: not_text.ich isn't text (byte 4)\n"
+    }
+}
+
+// ---- reports
+
+priv fn drawing(text: str) -> str needs { World } { painted(text, PLAIN) }
+
+priv fn painted(text: str, paint: Paint) -> str needs { World } {
+    let s = Session.new(Limits { steps: 100_000, bytes: 1_048_576, ..Limits {} })
+    try { let _ = s.run("test", 1, text)?; "" } catch { std.sys.IoError { kind, .. } => "$kind", e => s.report(e, paint) }
+}
+
+test "a report shows the line, the spot, a hint and how it got there" {
+    provide { World.Silent } {
+        assert drawing("let average(xs) = {\n  sum(xs) / len(xs)\n}\nlet report(xs) = \"average {average(xs)}\"\n\nreport([])") == """
+            error: you can't divide by zero
+              ╭─ test:2:13
+            2 │   sum(xs) / len(xs)
+              │             ^^^^^^^ this is 0
+                 in `average`, called from test:4
+                 in `report`, called from test:6
+
+            """
+        assert drawing("\"a\" + 1") == """
+            error: `+` needs two numbers, but this is the text "a"
+              ╭─ test:1:1
+            1 │ "a" + 1
+              │ ^^^
+              ╰─ to join texts, use `++` or a hole: "like {this}"
+
+            """
+        // Endless recursion is one line, not fifteen hundred.
+        assert drawing("let deep(n) = 1 + deep(n)\ndeep(0)").ends_with("in `deep`, called from test:1, 1,499 deep\n     in `deep`, called from test:2\n")
+    }
+}
+
+test "carets line up under tabs, wide letters and invisible ones" {
+    provide { World.Silent } {
+        assert drawing("\t\"日本\" ++ 1").ends_with("\n1 │     \"日本\" ++ 1\n  │               ^\n  ╰─ turn it into text with `str(...)`, or use a hole: \"like {this}\"\n")
+        // Nothing in the source can send commands to the terminal.
+        assert drawing("\"\u{1b}[2J\u{7}\" + 1") == """
+            error: there is an invisible control character in this text
+              ╭─ test:1:2
+            1 │ "·[2J·" + 1
+              │  ^
+              ╰─ write it as \\u{1b}
+
+            """
+        assert drawing("# \u{1b}[2J\n5\u{7}").ends_with("\n2 │ 5·\n  │  ^\n")
+    }
+}
+
+test "a very long line is cut to the part that matters" {
+    provide { World.Silent } {
+        let sums = "1000000 + ".repeat(50)
+        let out = drawing("$sums 7 / 0 + $sums 1")
+        assert out.replace(" 7 / 0 + 1000000", "") != out
+        for line in out.lines() { assert line.str_width() < 120 }
+        // And one long thing that is wrong all the way through.
+        for line in drawing("\"${"ab".repeat(400)}\" + 1").lines() { assert line.str_width() < 120 }
+    }
+}
+
+test "colour is all or nothing" {
+    provide { World.Silent } {
+        let plain = drawing("1 / 0")
+        let colour = painted("1 / 0", Paint { on: true })
+        assert plain.replace("\u{1b}", "") == plain
+        let left = colour
+        for c in [RED, AMBER, GREEN, BLUE, GREY, BOLD, "\u{1b}[0m"] { left = left.replace(c, "") }
+        assert left == plain
+    }
+}
+
+test "any error can be drawn" {
+    provide { World.Silent } {
+        verify.property(seed: 7, trials: 3000) { mut t =>
+            let text = if t.bool() { soup(mut t) } else { std.text.from_utf8_lossy(t.bytes(60)) }
+            let out = drawing(text)
+            let fine = out == "" || out.starts_with("error: ")
+            for line in out.lines() { if line.str_width() > 220 { fine = false } }
+            fine
+        }
+    }
+}

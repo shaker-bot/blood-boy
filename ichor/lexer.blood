@@ -1,0 +1,267 @@
+/// Turns source text into tokens.
+namespace ichor
+
+@derive(Eq, Show)
+pub enum Token {
+    Number(u64)
+    Text(str)
+    /// `"a{`, `}b{` and `}c"`: the pieces of a text around its holes.
+    Open(str)
+    Middle(str)
+    Close(str)
+    Name(str)
+    /// A keyword or a symbol.
+    Mark(str)
+    End
+}
+
+pub struct Lexeme {
+    pub token: Token
+    pub span: Span
+    /// Whether a line break comes before it.
+    pub fresh: bool
+}
+
+const KEYWORDS: [str; 10] = ["let", "if", "else", "match", "and", "or", "not", "true", "false", "nothing"]
+
+const SYMBOLS: [str; 25] = [
+    "|>", "->", "=>", "==", "!=", "<=", ">=", "++", "..",
+    "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", "[", "]", "{", "}", ",", ";",
+]
+
+/// Things other languages write, and what to write here.
+const STRANGERS: [(str, str); 11] = [
+    ("//", "comments start with `#`"),
+    ("&&", "write `and`"),
+    ("||", "write `or`"),
+    ("!", "write `not`"),
+    ("|", "to pass a value along, write `|>`"),
+    ("&", "write `and`"),
+    ("'", "text goes in double quotes, like \"this\""),
+    ("“", "use straight quotes, like \"this\""),
+    ("”", "use straight quotes, like \"this\""),
+    (":", "names don't need types here"),
+    (".", "to call a function on a value, write `value |> function`"),
+]
+
+pub const BIGGEST: u64 = 9_223_372_036_854_775_808
+
+/// A `{` inside a text that has not met its `}` yet.
+@derive(Copy)
+priv struct Hole {
+    at: u64
+    braces: u64
+}
+
+priv struct Lexer {
+    at: u64 = 0
+    base: u64
+    fresh: bool = true
+    holes: Vec<Hole> = []
+    out: Vec<Lexeme> = []
+}
+
+priv fn span(lx: Lexer, from: u64, to: u64) -> Span { Span { from: lx.base + from, to: lx.base + to } }
+
+priv fn push(mut lx: Lexer, move token: Token, from: u64) {
+    lx.out.push(Lexeme { token, span: span(lx, from, lx.at), fresh: lx.fresh })
+    lx.fresh = false
+}
+
+priv fn name_start(c: u8) -> bool { std.text.is_ascii_alpha(c) || c == '_' }
+
+priv fn name_part(c: u8) -> bool { name_start(c) || std.text.is_ascii_digit(c) }
+
+/// Splits `text` into tokens, ending with `End`. `base` is where the text starts in the session.
+pub fn lex(text: str, base: u64) -> Vec<Lexeme> fails { Problem } {
+    let lx = Lexer { base }
+    if text.starts_with("\u{feff}") { lx.at = 3 }
+    while lx.at < text.len() { step(text, mut lx)? }
+    if lx.holes.len() > 0 { fail open_hole(lx) }
+    push(mut lx, .End, text.len())
+    lx.out
+}
+
+priv fn step(text: str, mut lx: Lexer) fails { Problem } {
+    let from = lx.at
+    let c = text.byte(from)
+    if c == '\n' {
+        if lx.holes.len() > 0 { fail open_hole(lx) }
+        lx.fresh = true
+        lx.at += 1
+    } else if c == ' ' || c == '\t' || c == '\r' {
+        lx.at += 1
+    } else if c == '#' {
+        lx.at = std.text.skip_bytes(text, from) { b => b != '\n' }
+    } else if std.text.is_ascii_digit(c) {
+        number(text, mut lx)?
+    } else if name_start(c) {
+        lx.at = std.text.skip_bytes(text, from) { b => name_part(b) }
+        if lx.at < text.len() && text.byte(lx.at) == '?' { lx.at += 1 }
+        let word: str = text[from..lx.at].clone()
+        if is_keyword(word) { push(mut lx, .Mark(word), from) } else { push(mut lx, .Name(word), from) }
+    } else if c == '"' {
+        lx.at += 1
+        piece(text, mut lx, from, false)?
+    } else {
+        symbol(text, mut lx)?
+    }
+}
+
+priv fn is_keyword(word: str) -> bool {
+    for k in KEYWORDS { if k == word { return true } }
+    false
+}
+
+priv fn number(text: str, mut lx: Lexer) fails { Problem } {
+    let from = lx.at
+    lx.at = std.text.skip_bytes(text, from) { b => std.text.is_ascii_digit(b) || b == '_' }
+    let end = lx.at
+    if end < text.len() && name_start(text.byte(end)) {
+        let stop = std.text.skip_bytes(text, end) { b => name_part(b) }
+        fail Problem { message: "a name can't start with a digit", span: span(lx, from, stop), label: "starts with a digit" }
+    }
+    if end + 1 < text.len() && text.byte(end) == '.' && std.text.is_ascii_digit(text.byte(end + 1)) {
+        let stop = std.text.skip_bytes(text, end + 1) { b => std.text.is_ascii_digit(b) }
+        fail Problem {
+            message: "ichor only has whole numbers", span: span(lx, from, stop), label: "has a decimal point"
+            hint: "count in smaller units, like cents or thousandths"
+        }
+    }
+    let digits: str = text[from..end].clone()
+    let value = std.text.parse_u64(digits.replace("_", "")) ?? std.u64.MAX
+    if value > BIGGEST { fail too_big(span(lx, from, end)) }
+    push(mut lx, .Number(value), from)
+}
+
+pub fn too_big(span: Span) -> Problem {
+    Problem {
+        message: "this number is too big", span, label: "too big"
+        hint: "numbers go from -9223372036854775808 to 9223372036854775807"
+    }
+}
+
+priv fn symbol(text: str, mut lx: Lexer) fails { Problem } {
+    let from = lx.at
+    for s in STRANGERS {
+        // `!` and `|` are only strange when they don't start `!=` or `|>`.
+        if std.text.matches_at(text, from, s.0) && !std.text.matches_at(text, from, "!=") && !std.text.matches_at(text, from, "|>")
+            && !std.text.matches_at(text, from, "..")
+        {
+            fail Problem { message: "`${s.0}` means nothing in ichor", span: span(lx, from, from + s.0.len()), hint: s.1.clone() }
+        }
+    }
+    for s in SYMBOLS {
+        if !std.text.matches_at(text, from, s) { continue }
+        lx.at += s.len()
+        if lx.holes.len() > 0 {
+            let top = lx.holes.len() - 1
+            if s == "{" { lx.holes[top].braces += 1 }
+            if s == "}" {
+                if lx.holes[top].braces == 0 {
+                    lx.holes.truncate(top)
+                    piece(text, mut lx, from, true)?
+                    return
+                }
+                lx.holes[top].braces -= 1
+            }
+        }
+        push(mut lx, .Mark(s.clone()), from)
+        return
+    }
+    let c = std.text.decode_char(text, from)
+    let shown = visible(text[from..from + c.len])
+    fail Problem {
+        message: "`$shown` means nothing in ichor", span: span(lx, from, from + c.len)
+        hint: if c.c > 127 { "names use a to z, A to Z, 0 to 9 and _, and anything goes inside \"quotes\"" } else { "" }
+    }
+}
+
+/// Reads text up to its closing quote or its next hole. `lx.at` is just past the quote or brace.
+priv fn piece(text: str, mut lx: Lexer, from: u64, inside: bool) fails { Problem } {
+    let out = ""
+    loop {
+        let start = lx.at
+        lx.at = std.text.skip_bytes(text, start) { b => b >= ' ' && b != '"' && b != '\\' && b != '{' }
+        out.push(text[start..lx.at])
+        let c: u8 = if lx.at < text.len() { text.byte(lx.at) } else { '\n' }
+        if c == '\n' {
+            if lx.holes.len() > 0 { fail open_hole(lx) }
+            fail Problem {
+                message: "this text never ends", span: span(lx, from, lx.at), label: "starts here"
+                hint: "add a closing \" at the end, or write \\n for a new line"
+            }
+        }
+        lx.at += 1
+        if c == '"' {
+            push(mut lx, if inside { .Close(out) } else { .Text(out) }, from)
+            return
+        }
+        if c == '{' {
+            push(mut lx, if inside { .Middle(out) } else { .Open(out) }, from)
+            lx.holes.push(Hole { at: lx.at - 1, braces: 0 })
+            return
+        }
+        if c == '\\' { escape(text, mut lx, mut out)? }
+        else if c == '\t' { out.push("\t") }
+        else {
+            fail Problem {
+                message: "there is an invisible control character in this text", span: span(lx, lx.at - 1, lx.at)
+                hint: "write it as \\u{${std.text.fmt_hex_u64(c.to_u64(), 1)}}"
+            }
+        }
+    }
+}
+
+priv fn escape(text: str, mut lx: Lexer, mut out: str) fails { Problem } {
+    let slash = lx.at - 1
+    let c: u8 = if lx.at < text.len() { text.byte(lx.at) } else { ' ' }
+    lx.at += 1
+    match c {
+        'n' => { out.push("\n"); return }
+        't' => { out.push("\t"); return }
+        '"' | '\\' | '{' | '}' => { out.push(std.text.from_scalar(c.to_u32())); return }
+        _ => ()
+    }
+    if c == 'u' && std.text.matches_at(text, lx.at, "{") {
+        let end = std.text.skip_bytes(text, lx.at + 1) { b => hex(b) is .Some(_) }
+        let code: u64 = 0
+        for i in lx.at + 1..end { code = std.num.min(code * 16 + (hex(text.byte(i)) ?? 0), 0x110000) }
+        let real = code < 0xd800 || code > 0xdfff && code < 0x110000
+        if end > lx.at + 1 && real && std.text.matches_at(text, end, "}") {
+            out.push(std.text.from_scalar(code.to_u32()))
+            lx.at = end + 1
+            return
+        }
+    }
+    let stop = std.num.min(slash + 2, text.len())
+    fail Problem {
+        message: "I don't know this escape", span: span(lx, slash, text.floor_char_boundary(stop))
+        hint: "the escapes are \\n \\t \\\" \\\\ \\{ \\} and \\u{1f980}"
+    }
+}
+
+priv fn hex(b: u8) -> Option<u64> {
+    if std.text.is_ascii_digit(b) { return .Some((b - '0').to_u64()) }
+    let low = std.text.ascii_lower(b)
+    if low >= 'a' && low <= 'f' { .Some((low - 'a').to_u64() + 10) } else { .None }
+}
+
+priv fn open_hole(lx: Lexer) -> Problem {
+    let at = lx.holes[0].at
+    Problem {
+        message: "this `{` opens a hole in the text, but nothing closes it", span: span(lx, at, at + 1), label: "opened here"
+        hint: "close it with `}` on the same line, or write \\{ for a plain brace"
+    }
+}
+
+/// The token in the words an error message uses.
+pub fn Token.says(t: Token) -> str {
+    match t {
+        .Number(n) => "`$n`"
+        .Text(_) | .Open(_) => "some text"
+        .Middle(_) | .Close(_) => "the end of the hole"
+        .Name(s) | .Mark(s) => "`$s`"
+        .End => "the end"
+    }
+}
