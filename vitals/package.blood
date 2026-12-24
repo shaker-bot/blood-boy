@@ -1,0 +1,8 @@
+/// A terminal system monitor that draws your CPU as a heartbeat.
+Package {
+    name: "vitals"
+    version: "0.1.0"
+    entry: "vitals.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }]
+}

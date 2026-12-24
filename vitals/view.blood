@@ -1,0 +1,184 @@
+/// Draws the state. Pure: the same state always gives the same screen.
+namespace vitals
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    SortCpu
+    SortMemory
+    Pause
+    Quit
+}
+
+const RED: tui.Color = tui.Color.hex(0xff4d5e)
+const ROSE: tui.Color = tui.Color.hex(0xb3324a)
+const AMBER: tui.Color = tui.Color.hex(0xffb454)
+const GREEN: tui.Color = tui.Color.hex(0x7fd88f)
+const BLUE: tui.Color = tui.Color.hex(0x6cb6ff)
+const GREY: tui.Color = tui.Color.hex(0x8b8f98)
+const FAINT: tui.Color = tui.Color.hex(0x5a5e66)
+
+pub fn heat(permille: u64) -> tui.Color {
+    if permille < 500 { GREEN } else if permille < 800 { AMBER } else { RED }
+}
+
+/// 1536 -> "1.5M", from kilobytes.
+pub fn size(kb: u64) -> str {
+    let v = kb.to_f64()
+    if kb < 1024 { "${kb}K" }
+    else if kb < 1024 * 1024 { "${std.text.fmt_f64_fixed(v / 1024.0, 1)}M" }
+    else { "${std.text.fmt_f64_fixed(v / 1048576.0, 1)}G" }
+}
+
+pub fn percent(permille: u64) -> str { "${permille / 10}.${permille % 10}%" }
+
+pub fn uptime(s: u64) -> str {
+    let days = s / 86400
+    let hours = s / 3600 % 24
+    let mins = s / 60 % 60
+    if days > 0 { "${days}d ${hours}h" } else { "${hours}h ${mins}m" }
+}
+
+priv fn left(s: str, width: u64) -> str {
+    let out = ""
+    std.text.push_pad_end(mut out, s, width, std.text.Char(' '))
+    out
+}
+
+priv fn right(s: str, width: u64) -> str {
+    let out = ""
+    std.text.push_pad_start(mut out, s, width, std.text.Char(' '))
+    out
+}
+
+priv fn heading(mut v: tui.View<Msg>, title: str, note: str) {
+    v.row(width: .Fill, height: .fixed(1)) { v =>
+        v.text(title, foreground: GREY, bold: true)
+        v.spacer(.Fill, .fixed(1))
+        v.text(note, foreground: FAINT)
+    }
+}
+
+priv fn heart(s: State, mut v: tui.View<Msg>, cols: u64, rows: u64) {
+    // Filled while the beat is in its spike, hollow the rest of the time.
+    let mark = if !s.paused && s.phase > 0.28 && s.phase < 0.55 { "♥" } else { "♡" }
+    v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+        v.text(mark, foreground: RED, bold: true)
+        v.text("${s.bpm()} bpm", foreground: RED, bold: true)
+        v.text(s.mood(), foreground: GREY)
+        v.spacer(.Fill, .fixed(1))
+        v.text("cpu ${percent(s.cpu)}", foreground: heat(s.cpu), bold: true)
+    }
+    for line in line_rows(s.ecg, cols, rows) { v.text(line, foreground: RED) }
+}
+
+priv fn cores(s: State, mut v: tui.View<Msg>, rows: u64) {
+    heading(mut v, "cores", "${s.cores.len()}")
+    // With more cores than rows, show the busiest.
+    let order: Vec<u64> = [i for i in 0..s.cores.len()]
+    if order.len() > rows {
+        order.sort_by { a, b => if s.cores[a] != s.cores[b] { s.cores[b].cmp(s.cores[a]) } else { a.cmp(b) } }
+        order.truncate(rows)
+    }
+    for i in order {
+        let load = s.cores[i]
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+            v.text(right("$i", 3), foreground: FAINT)
+            v.progress(foreground: heat(load), permille: load.to_u16())
+            v.text(right(percent(load), 6), foreground: heat(load))
+        }
+    }
+}
+
+priv fn memory(s: State, mut v: tui.View<Msg>, cols: u64, rows: u64) {
+    let used = s.mem_permille()
+    heading(mut v, "memory", "${size(s.mem_used_kb())} of ${size(s.now.mem_total_kb)}")
+    v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+        v.progress(foreground: heat(used), permille: used.to_u16())
+        v.text(right(percent(used), 6), foreground: heat(used))
+    }
+    heading(mut v, "network", "down ${size(s.rx_rate / 1024)}/s  up ${size(s.tx_rate / 1024)}/s")
+    heading(mut v, "cpu history", "")
+    if rows > 4 {
+        for line in area_rows(s.cpu_history, cols, rows - 4) { v.text(line, foreground: ROSE) }
+    }
+}
+
+priv fn processes(s: State, mut v: tui.View<Msg>, cols: u64, rows: u64) {
+    let by_cpu = s.sort is .Cpu
+    let name_w = if cols > 40 { cols - 34 } else { 8 }
+    v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+        v.text(right("pid", 7), foreground: GREY, bold: true)
+        v.text(left("process", name_w), foreground: GREY, bold: true)
+        v.text(right("cpu", 8), foreground: if by_cpu { RED } else { GREY }, bold: true, underline: by_cpu)
+        v.on_click(.SortCpu)
+        v.text(right("memory", 9), foreground: if by_cpu { GREY } else { RED }, bold: true, underline: !by_cpu)
+        v.on_click(.SortMemory)
+    }
+    let count = std.num.min(s.now.procs.len(), rows)
+    for i in 0..count {
+        let p = s.now.procs[i]
+        let quiet = p.permille == 0
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+            v.text(right("${p.pid}", 7), foreground: FAINT)
+            v.text_untrusted(p.name, foreground: if quiet { GREY } else { BLUE }, width: .fixed(name_w.to_u16()))
+            v.text(right(percent(p.permille), 8), foreground: if quiet { FAINT } else { heat(p.permille) })
+            v.text(right(size(p.rss_kb), 9), foreground: GREY)
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: tui.View<Msg>) {
+    let cols = v.width().to_u64()
+    let rows = v.height().to_u64()
+    if cols < 60 || rows < 20 {
+        v.text("vitals needs a terminal of at least 60 x 20 (this is $cols x $rows)", wrap: true, width: .Fill)
+        return
+    }
+    let inner = cols - 4
+    let ecg_rows = std.num.clamp(rows / 5, 4, 9)
+    let mid_rows = std.num.clamp(rows / 4, 6, 12)
+    // Three boxes with borders, the title and the hint line.
+    let used = 2 + (ecg_rows + 3) + (mid_rows + 2) + 3
+    let proc_rows = if rows > used { rows - used } else { 0 }
+    let half = (cols - 1) / 2
+    let framed: tui.Box = .{ width: .Fill, border: .Rounded, border_color: FAINT, padding: .x(1) }
+
+    v.col(width: .Fill, height: .Fill) { v =>
+        v.row(width: .Fill, height: .fixed(1), padding: .x(1), gap: 2) { v =>
+            v.text("vitals", foreground: RED, bold: true)
+            v.text("up ${uptime(s.now.uptime_s)}", foreground: GREY)
+            v.spacer(.Fill, .fixed(1))
+            v.text("load ${s.now.load}", foreground: GREY)
+            v.text("${s.now.procs.len()} processes", foreground: GREY)
+        }
+        v.col(.{ height: .fixed((ecg_rows + 3).to_u16()), ..framed }) { v => heart(s, mut v, inner, ecg_rows) }
+        v.row(width: .Fill, height: .fixed((mid_rows + 2).to_u16()), gap: 1) { v =>
+            v.col(.{ height: .Fill, ..framed }) { v => cores(s, mut v, mid_rows - 1) }
+            v.col(.{ height: .Fill, ..framed }) { v => memory(s, mut v, half - 4, mid_rows) }
+        }
+        v.col(.{ height: .Fill, ..framed }) { v => processes(s, mut v, inner, proc_rows) }
+        tui.kit.key_hints(mut v, "keys", [
+            .{ key: "c", label: "sort by cpu" }
+            .{ key: "m", label: "sort by memory" }
+            .{ key: "space", label: if s.paused { "resume" } else { "pause" } }
+            .{ key: "q", label: "quit" }
+        ])
+    }
+}
+
+pub fn update(mut s: State, msg: Msg) -> tui.Action {
+    match msg {
+        .SortCpu => { s.sort = .Cpu; s.order(); .Redraw }
+        .SortMemory => { s.sort = .Memory; s.order(); .Redraw }
+        .Pause => { s.paused = !s.paused; .Redraw }
+        .Quit => .Quit
+    }
+}
+
+pub fn key(ev: terminal.Event) -> Option<Msg> {
+    if tui.matches_chord(tui.chord('q', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) { return .Some(.Quit) }
+    if tui.matches_chord(tui.chord('c', 0), ev) { return .Some(.SortCpu) }
+    if tui.matches_chord(tui.chord('m', 0), ev) { return .Some(.SortMemory) }
+    if tui.matches_chord(tui.chord(' ', 0), ev) { return .Some(.Pause) }
+    .None
+}

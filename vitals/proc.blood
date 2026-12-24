@@ -1,0 +1,117 @@
+/// Reads Linux's /proc. Every function takes the root folder and only needs `std.sys.Fs`,
+/// so the tests run against an in-memory file system.
+namespace vitals
+
+@derive(Copy, Eq, Show)
+pub struct CpuTime {
+    pub busy: u64 = 0
+    pub total: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Proc {
+    pub pid: u64
+    pub name: str
+    /// Clock ticks used since the process started.
+    pub ticks: u64
+    pub rss_kb: u64
+    /// CPU use since the last sample, where 1000 is one full core.
+    pub permille: u64 = 0
+}
+
+pub struct Reading {
+    pub cpu: CpuTime = CpuTime {}
+    pub cores: Vec<CpuTime> = []
+    pub mem_total_kb: u64 = 0
+    pub mem_free_kb: u64 = 0
+    pub net_rx: u64 = 0
+    pub net_tx: u64 = 0
+    pub load: str = "-"
+    pub uptime_s: u64 = 0
+    pub procs: Vec<Proc> = []
+}
+
+/// A missing or unreadable file is an empty one: processes come and go while we read.
+priv fn slurp(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+pub fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+/// `cpu0 user nice system idle iowait irq softirq steal ...`
+pub fn parse_cpu_line(line: str) -> CpuTime {
+    let words = std.text.split_whitespace(line)
+    let t = CpuTime {}
+    // guest time (columns 9 and 10) is already counted in user time.
+    for i in 1..std.num.min(words.len(), 9) {
+        let n = number(words[i])
+        t.total += n
+        if i != 4 && i != 5 { t.busy += n }
+    }
+    t
+}
+
+/// `/proc/PID/stat` puts the name in brackets, and the name may hold spaces and brackets.
+pub fn parse_stat(pid: u64, text: str) -> Option<Proc> {
+    let open = (try text.find("(")).ok() ?? return .None
+    let close = open
+    for i in open..text.len() {
+        if text.byte(i) == ')' { close = i }
+    }
+    if close <= open + 1 { return .None }
+    let rest = std.text.split_whitespace(text[close + 1..])
+    if rest.len() < 22 { return .None }
+    .Some(Proc {
+        pid
+        name: text[open + 1..close].clone()
+        ticks: number(rest[11]) + number(rest[12])
+        rss_kb: number(rest[21]) * 4
+    })
+}
+
+priv fn read_procs(root: str) -> Vec<Proc> needs { std.sys.Fs } {
+    let out: Vec<Proc> = []
+    let entries = std.sys.Fs.list(root) ?? return out
+    for e in entries {
+        let pid = std.num.parse_u64(e.name) ?? continue
+        if parse_stat(pid, slurp("$root/${e.name}/stat")) is .Some(p) { out.push(p.clone()) }
+    }
+    out
+}
+
+pub fn read_all(root: str) -> Reading needs { std.sys.Fs } {
+    let r = Reading {}
+    for line in slurp("$root/stat").lines() {
+        if line.starts_with("cpu ") {
+            r.cpu = parse_cpu_line(line)
+        } else if line.starts_with("cpu") {
+            r.cores.push(parse_cpu_line(line))
+        }
+    }
+    for line in slurp("$root/meminfo").lines() {
+        let words = std.text.split_whitespace(line)
+        if words.len() < 2 { continue }
+        if words[0] == "MemTotal:" { r.mem_total_kb = number(words[1]) }
+        if words[0] == "MemAvailable:" { r.mem_free_kb = number(words[1]) }
+    }
+    for line in slurp("$root/net/dev").lines() {
+        let at = line.find(":") ?? continue
+        if line[..at].trim() == "lo" { continue }
+        let words = std.text.split_whitespace(line[at + 1..])
+        if words.len() < 9 { continue }
+        r.net_rx += number(words[0])
+        r.net_tx += number(words[8])
+    }
+    let load = std.text.split_whitespace(slurp("$root/loadavg"))
+    if load.len() >= 3 { r.load = "${load[0]} ${load[1]} ${load[2]}" }
+    let up = slurp("$root/uptime")
+    r.uptime_s = number(up[..up.find(".") ?? 0])
+    r.procs = read_procs(root)
+    r
+}
+
+/// Share of the time between two samples that was busy, 0 to 1000.
+pub fn busy_permille(before: CpuTime, now: CpuTime) -> u64 {
+    if now.total <= before.total || now.busy < before.busy { return 0 }
+    std.num.min((now.busy - before.busy) * 1000 / (now.total - before.total), 1000)
+}

@@ -1,0 +1,103 @@
+/// What the monitor remembers between samples. No I/O here.
+namespace vitals
+
+/// Samples kept for the graphs, enough for a 250-column terminal.
+const KEEP: u64 = 500
+
+@derive(Copy, Eq, Show)
+pub enum Sort { Cpu, Memory }
+
+pub struct State {
+    pub now: Reading = Reading {}
+    /// How many samples have been taken. Rates need two.
+    pub samples: u64 = 0
+    pub cpu: u64 = 0
+    pub cores: Vec<u64> = []
+    pub cpu_history: Vec<u64> = []
+    pub rx_rate: u64 = 0
+    pub tx_rate: u64 = 0
+    pub ecg: Vec<Span> = []
+    pub phase: f64 = 0.0
+    pub sort: Sort = .Cpu
+    pub paused: bool = false
+    pub last_sample_ns: u64 = 0
+    pub last_frame_ns: u64 = 0
+}
+
+pub fn State.mem_permille(s: State) -> u64 {
+    if s.now.mem_total_kb == 0 { return 0 }
+    s.mem_used_kb() * 1000 / s.now.mem_total_kb
+}
+
+pub fn State.mem_used_kb(s: State) -> u64 {
+    if s.now.mem_free_kb > s.now.mem_total_kb { 0 } else { s.now.mem_total_kb - s.now.mem_free_kb }
+}
+
+pub fn State.bpm(s: State) -> u64 { bpm(s.cpu) }
+
+pub fn State.mood(s: State) -> str {
+    if s.paused { "paused" }
+    else if s.cpu < 100 { "asleep" }
+    else if s.cpu < 350 { "resting" }
+    else if s.cpu < 700 { "working" }
+    else if s.cpu < 900 { "racing" }
+    else { "critical" }
+}
+
+priv fn rate(before: u64, now: u64, elapsed_ns: u64) -> u64 {
+    if now <= before || elapsed_ns == 0 { return 0 }
+    ((now - before).to_f64() * 1.0e9 / elapsed_ns.to_f64()).to_u64()
+}
+
+/// Folds in a new reading taken `elapsed_ns` after the last one.
+pub fn State.absorb(mut s: State, move next: Reading, elapsed_ns: u64) {
+    if s.samples > 0 {
+        s.cpu = busy_permille(s.now.cpu, next.cpu)
+        s.cores.clear()
+        for i in 0..next.cores.len() {
+            let before = if i < s.now.cores.len() { s.now.cores[i] } else { next.cores[i] }
+            s.cores.push(busy_permille(before, next.cores[i]))
+        }
+        s.cpu_history.push(s.cpu)
+        if s.cpu_history.len() > KEEP { let _ = s.cpu_history.remove(0) ?? 0 }
+        s.rx_rate = rate(s.now.net_rx, next.net_rx, elapsed_ns)
+        s.tx_rate = rate(s.now.net_tx, next.net_tx, elapsed_ns)
+        let old: Map<u64, u64> = Map.new()
+        for p in s.now.procs { old.insert(p.pid, p.ticks) }
+        for p in mut next.procs {
+            let before = old.get(p.pid) ?? p.ticks
+            // Linux counts 100 ticks a second.
+            p.permille = rate(before, p.ticks, elapsed_ns) * 10
+        }
+    }
+    s.now = next
+    s.samples += 1
+    s.order()
+}
+
+pub fn State.order(mut s: State) {
+    if s.sort is .Cpu {
+        s.now.procs.sort_by { a, b =>
+            if a.permille != b.permille { b.permille.cmp(a.permille) }
+            else if a.ticks != b.ticks { b.ticks.cmp(a.ticks) }
+            else { a.pid.cmp(b.pid) }
+        }
+    } else {
+        s.now.procs.sort_by { a, b =>
+            if a.rss_kb != b.rss_kb { b.rss_kb.cmp(a.rss_kb) } else { a.pid.cmp(b.pid) }
+        }
+    }
+}
+
+/// Moves the heartbeat on by `elapsed_ns`. The trace scrolls 48 dots a second.
+pub fn State.beat(mut s: State, elapsed_ns: u64) {
+    if s.paused { return }
+    let dots = std.num.min((elapsed_ns.to_f64() * 48.0 / 1.0e9 + 0.5).to_u64(), KEEP)
+    let step = s.bpm().to_f64() / 60.0 / 48.0
+    for _ in 0..dots {
+        s.ecg.push(ecg_span(s.phase, s.phase + step))
+        s.phase = s.phase + step
+        s.phase = s.phase - s.phase.floor()
+    }
+    while s.ecg.len() > KEEP { let _ = s.ecg.remove(0) ?? Span { lo: 0, hi: 0 } }
+}

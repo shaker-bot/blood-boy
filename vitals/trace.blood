@@ -1,0 +1,86 @@
+/// Turns numbers into braille pictures. Each character is 2 dots wide and 4 dots tall.
+namespace vitals
+
+/// One dot column of the trace: the lowest and highest value it passed through, 0 to 1000.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub lo: u64
+    pub hi: u64
+}
+
+/// Resting height of the ECG line.
+pub const BASELINE: u64 = 300
+
+/// A smooth bump centred on `at`, `width` wide on each side. 1 at the centre, 0 outside.
+priv fn bump(x: f64, at: f64, width: f64) -> f64 {
+    let d = (x - at) / width
+    let k = 1.0 - d * d
+    if k <= 0.0 { 0.0 } else { k * k }
+}
+
+/// Height of a heartbeat at `phase` (0 to 1): the P wave, the QRS spike, then the T wave.
+pub fn ecg(phase: f64) -> f64 {
+    0.12 * bump(phase, 0.20, 0.07)
+        - 0.12 * bump(phase, 0.315, 0.025)
+        + 0.68 * bump(phase, 0.35, 0.030)
+        - 0.26 * bump(phase, 0.39, 0.030)
+        + 0.20 * bump(phase, 0.62, 0.10)
+}
+
+/// The part of a beat between two phases, sampled finely enough not to miss the spike.
+pub fn ecg_span(from: f64, to: f64) -> Span {
+    let lo: u64 = 1000
+    let hi: u64 = 0
+    for i in 0..=16u64 {
+        let p = from + (to - from) * i.to_f64() / 16.0
+        let y = (BASELINE.to_f64() + 1000.0 * ecg(p - p.floor())).to_u64()
+        let y = std.num.min(y, 1000)
+        lo = std.num.min(lo, y)
+        hi = std.num.max(hi, y)
+    }
+    Span { lo, hi }
+}
+
+/// Beats per minute for a CPU load of 0 to 1000: 50 asleep, 190 flat out.
+pub fn bpm(permille: u64) -> u64 { 50 + std.num.min(permille, 1000) * 140 / 1000 }
+
+/// Bit for the dot at column `x` (0 or 1), row `y` (0 at the top, 3 at the bottom).
+priv fn dot(x: u64, y: u64) -> u32 {
+    if y == 3 { return if x == 0 { 0x40 } else { 0x80 } }
+    let shift = (x * 3 + y).to_u32()
+    let one: u32 = 1
+    one << shift
+}
+
+priv fn to_rows(dots: Vec<u32>, cols: u64, rows: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in 0..rows {
+        let line = ""
+        for c in 0..cols { line.push(std.text.from_scalar(0x2800 + dots[r * cols + c])) }
+        out.push(line)
+    }
+    out
+}
+
+/// Draws the newest `cols * 2` spans, right-aligned, as one line of the given thickness.
+pub fn line_rows(spans: Vec<Span>, cols: u64, rows: u64) -> Vec<str> {
+    let dots = Vec.filled<u32>(cols * rows, 0)
+    let height = rows * 4
+    let width = cols * 2
+    let count = std.num.min(spans.len(), width)
+    for i in 0..count {
+        let s = spans[spans.len() - count + i]
+        let x = width - count + i
+        let top = height - 1 - s.hi * (height - 1) / 1000
+        let bottom = height - 1 - s.lo * (height - 1) / 1000
+        for y in top..=bottom { dots[y / 4 * cols + x / 2] |= dot(x % 2, y % 4) }
+    }
+    to_rows(dots, cols, rows)
+}
+
+/// Draws the newest `cols * 2` values (0 to 1000), right-aligned, filled down to the bottom.
+pub fn area_rows(values: Vec<u64>, cols: u64, rows: u64) -> Vec<str> {
+    let spans: Vec<Span> = []
+    for v in values { spans.push(Span { lo: 0, hi: std.num.min(v, 1000) }) }
+    line_rows(spans, cols, rows)
+}

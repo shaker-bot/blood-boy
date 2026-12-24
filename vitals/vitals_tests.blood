@@ -1,0 +1,146 @@
+namespace vitals
+
+priv fn stat_line(pid: u64, name: str, ticks: u64, pages: u64) -> str {
+    // Fields 3 to 24 of /proc/PID/stat; user time is 14th, resident pages 24th.
+    "$pid ($name) S 1 1 1 0 -1 4194304 85 0 0 0 $ticks 0 0 0 20 0 1 0 48857 2928640 $pages 99\n"
+}
+
+/// A two-core machine. `busy` is the ticks spent working so far, out of `total` per core.
+priv fn fake_proc(busy: u64, total: u64, worker_ticks: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let idle = total - busy
+    for dir in ["/proc/net", "/proc/7", "/proc/42"] { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.write_text("/proc/stat", "cpu  ${busy * 2} 0 0 ${idle * 2} 0 0 0 0 0 0\ncpu0 $busy 0 0 $idle 0 0 0 0 0 0\ncpu1 $busy 0 0 $idle 0 0 0 0 0 0\nintr 5\n")?
+    std.sys.write_text("/proc/meminfo", "MemTotal:  8388608 kB\nMemFree:  100 kB\nMemAvailable:  6291456 kB\n")?
+    std.sys.write_text("/proc/net/dev", "Inter-| x\n face |bytes\n    lo: 999 1 0 0 0 0 0 0 999 1\n  eth0:${total * 1024} 1 0 0 0 0 0 0 2048 1\n")?
+    std.sys.write_text("/proc/loadavg", "0.50 0.25 0.10 1/99 4242\n")?
+    std.sys.write_text("/proc/uptime", "93784.20 1.0\n")?
+    std.sys.write_text("/proc/7/stat", stat_line(7, "idler", 5, 2048))?
+    std.sys.write_text("/proc/42/stat", stat_line(42, "web (worker) 1", worker_ticks, 256))?
+    std.sys.write_text("/proc/self", "not a process\n")?
+}
+
+test "a process name may contain spaces and brackets" {
+    let .Some(p) = parse_stat(42, stat_line(42, "web (worker) 1", 30, 256)) else { assert false; return }
+    assert p.name == "web (worker) 1"
+    assert p.ticks == 30
+    assert p.rss_kb == 1024
+}
+
+test "a truncated stat file is skipped, not misread" {
+    assert parse_stat(1, "") is .None
+    assert parse_stat(1, "1 (sh") is .None
+    assert parse_stat(1, "1 (sh) S 1 2") is .None
+}
+
+test "guest time is not counted twice" {
+    let t = parse_cpu_line("cpu 10 0 0 90 0 0 0 0 10 0")
+    assert t == CpuTime { busy: 10, total: 100 }
+}
+
+test "a missing /proc gives an empty reading instead of a crash" {
+    provide { std.sys.MemFs } {
+        let r = read_all("/proc")
+        assert r.procs.len() == 0 && r.cores.len() == 0 && r.uptime_s == 0
+    }
+}
+
+test "rates come from the difference between two samples" {
+    provide { std.sys.MemFs } {
+        let s = State {}
+        fake_proc(100, 1000, 10)?
+        s.absorb(read_all("/proc"), 0)
+        assert s.cpu == 0
+        // One second later: 100 more ticks per core, 75 of them busy, 60 of those in pid 42.
+        fake_proc(175, 1100, 70)?
+        s.absorb(read_all("/proc"), 1_000_000_000)
+        assert s.cpu == 750
+        assert s.cores == [750, 750]
+        assert s.rx_rate == 102_400
+        assert s.tx_rate == 0
+        assert s.mem_permille() == 250
+        assert s.now.uptime_s == 93784
+        assert s.now.procs.len() == 2
+        assert s.now.procs[0].pid == 42 && s.now.procs[0].permille == 600
+    }
+}
+
+test "sorting by memory puts the biggest process first" {
+    provide { std.sys.MemFs } {
+        fake_proc(100, 1000, 10)?
+        let s = State {}
+        s.absorb(read_all("/proc"), 0)
+        assert s.now.procs[0].pid == 42
+        let _ = update(mut s, .SortMemory)
+        assert s.now.procs[0].pid == 7
+    }
+}
+
+test "a counter that goes backwards reads as idle" {
+    assert busy_permille(CpuTime { busy: 50, total: 100 }, CpuTime { busy: 10, total: 20 }) == 0
+}
+
+test "the heart beats faster under load" {
+    assert bpm(0) == 50
+    assert bpm(1000) == 190
+    assert bpm(5000) == 190
+}
+
+test "every beat reaches its spike, at any heart rate" {
+    for load in [0u64, 250, 500, 750, 1000] {
+        let s = State { cpu: load }
+        // Three seconds holds at least two beats at the slowest rate.
+        for _ in 0..60u64 { s.beat(50_000_000) }
+        let peaks: u64 = 0
+        let above = false
+        for span in s.ecg {
+            if span.hi > 900 && !above { peaks += 1 }
+            above = span.hi > 900
+        }
+        assert peaks >= 2
+    }
+}
+
+test "a paused heart stands still" {
+    let s = State { paused: true }
+    s.beat(1_000_000_000)
+    assert s.ecg.len() == 0
+}
+
+test "braille graphs fill from the bottom right" {
+    assert area_rows([1000], 2, 1) == ["⠀⢸"]
+    assert area_rows([0], 1, 1) == ["⢀"]
+    assert area_rows([1000, 1000], 1, 2) == ["⣿", "⣿"]
+}
+
+test "history never outgrows its limit" {
+    let s = State {}
+    for _ in 0..700u64 { s.absorb(Reading {}, 1) }
+    assert s.cpu_history.len() == 500
+}
+
+test "the screen shows the numbers, and fits without overlaps at several sizes" {
+    provide { std.sys.MemFs } {
+        let s = State {}
+        fake_proc(100, 1000, 10)?
+        s.absorb(read_all("/proc"), 0)
+        fake_proc(175, 1100, 70)?
+        s.absorb(read_all("/proc"), 1_000_000_000)
+        s.beat(2_000_000_000)
+        for size in [(60u16, 20u16), (80u16, 24u16), (133u16, 41u16), (200u16, 60u16)] {
+            let app = tui.TestApp.new<Msg>(size.0, size.1)
+            app.draw { mut v => draw(s, mut v) }
+            assert app.contains("155 bpm")
+            assert app.contains("cpu 75.0%")
+            assert app.contains("2.0G of 8.0G")
+            assert app.contains("up 1d 2h")
+            assert app.contains("quit")
+            assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0
+        }
+    }
+}
+
+test "a tiny terminal gets a message instead of a mess" {
+    let app = tui.TestApp.new<Msg>(40, 10)
+    app.draw { mut v => draw(State {}, mut v) }
+    assert app.contains("vitals needs a terminal")
+}

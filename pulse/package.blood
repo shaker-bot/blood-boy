@@ -1,0 +1,7 @@
+/// A tiny synth: text score in, WAV file out.
+Package {
+    name: "pulse"
+    version: "0.1.0"
+    entry: "pulse.main"
+    deps: [Dep { name: "audio", source: .Blood, caps: [.Fs] }]
+}

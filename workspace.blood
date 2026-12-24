@@ -1,0 +1,12 @@
+/// Six small programs written in Blood. Each folder is its own package.
+Workspace {
+    members: ["vitals", "crypt", "platelet", "artery", "ichor", "pulse"]
+    toolchain: "0.0.22"
+    grants: [
+        Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

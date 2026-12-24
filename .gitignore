@@ -1,0 +1,8 @@
+.blood/
+/target/
+/build/
+*.wav
+*.db
+*.db-*
+node_modules/
+.claude/
